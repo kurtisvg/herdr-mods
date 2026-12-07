@@ -26,6 +26,7 @@ import {
   EditorState,
 } from "gpui-base";
 import {
+  props,
   spaces,
   machines,
   panes,
@@ -37,6 +38,7 @@ import {
   readTextFile,
   writeTextFile,
   watchFolder,
+  home,
   theme,
   settings,
   window,
@@ -279,6 +281,10 @@ async function directory(path, on) {
   return out;
 }
 
+function fullFilePath(root, path) {
+  return path?.startsWith("/") ? path : `${root}/${path}`;
+}
+
 export class Panel {
   init(_props, cx) {
     const sharedMode = shared("review-panel.mode");
@@ -440,6 +446,7 @@ export class Panel {
         return null;
       }
     };
+    this.setsSnapshot = localStorage.getItem("review.sets");
     const stored = read("review.sets");
     if (Array.isArray(stored?.sets)) return stored.sets;
     const old = read("review.drafts");
@@ -448,14 +455,32 @@ export class Panel {
         ? migrate(old, Date.now(), newKey)
         : [];
     if (old) {
-      localStorage.setItem("review.sets", JSON.stringify({ sets }));
+      const encoded = JSON.stringify({ sets });
+      localStorage.setItem("review.sets", encoded);
+      this.setsSnapshot = encoded;
       localStorage.removeItem("review.drafts");
     }
     return sets;
   }
 
+  syncExternalSets() {
+    const raw = localStorage.getItem("review.sets");
+    if (raw === this.setsSnapshot) return;
+    this.setsSnapshot = raw;
+    try {
+      const parsed = JSON.parse(raw ?? "null");
+      if (Array.isArray(parsed?.sets)) {
+        this.sets = parsed.sets;
+      }
+    } catch {
+      // Ignore malformed external snapshot.
+    }
+  }
+
   persist() {
-    localStorage.setItem("review.sets", JSON.stringify({ sets: this.sets }));
+    const encoded = JSON.stringify({ sets: this.sets });
+    this.setsSnapshot = encoded;
+    localStorage.setItem("review.sets", encoded);
   }
 
   // Reads the open file and the expanded folders that each tab saved.
@@ -704,7 +729,12 @@ export class Panel {
         if (!this.current(context)) return;
         this.error = null;
         this.watch(root, cx);
-        if (this.open) await this.load(context).catch(() => {});
+        const pendingReq = shared("files.open_request");
+        if (pendingReq && typeof pendingReq === "object" && pendingReq.nonce !== this.seenOpenReqNonce) {
+          this.consumeOpenRequest(pendingReq, cx);
+        } else if (this.open) {
+          await this.load(context).catch(() => {});
+        }
         const blocks = this.blocks;
         if (blocks) {
           cx.spawn(async (cx) => {
@@ -785,9 +815,7 @@ export class Panel {
   async readReplies() {
     if (this.sending) return;
     const set = this.mine();
-    const ids = (set?.comments ?? [])
-      .filter((c) => stateOf(c) !== "draft")
-      .map((c) => c.id);
+    const ids = (set?.comments ?? []).map((c) => c.id);
     if (!ids.length) return;
     const seq = this.replySeq;
     const r = await exec(
@@ -800,7 +828,15 @@ export class Panel {
     let changed = false;
     for (let i = 0; i + 1 < fields.length; i += 2) {
       const c = set.comments.find((c) => c.id === fields[i]);
-      if (c && applyReply(c, fields[i + 1], Date.now())) changed = true;
+      if (!c) continue;
+      if (stateOf(c) === "draft" && fields[i + 1].trim()) {
+        // Recover comments whose reply file already exists on disk (`PREPARE` deletes
+        // draft `<id>.md` files before `hc send`, so a non-empty reply file proves
+        // the review was delivered even if the client reloaded or was open on another screen).
+        c.state = "open";
+        changed = true;
+      }
+      if (applyReply(c, fields[i + 1], Date.now())) changed = true;
     }
     if (changed) this.persist();
   }
@@ -965,7 +1001,7 @@ export class Panel {
     ) {
       return null;
     }
-    const fullPath = `${this.editorRoot}/${this.editorPath}`;
+    const fullPath = fullFilePath(this.editorRoot, this.editorPath);
     const text = this.editor.value();
     const inflight =
       this.saveTask &&
@@ -1039,7 +1075,7 @@ export class Panel {
     const text = this.editor.value();
     const root = this.editorRoot;
     const path = this.editorPath;
-    const fullPath = `${root}/${path}`;
+    const fullPath = fullFilePath(root, path);
     if (!force && text === this.diskText) {
       this.dirty = false;
       return;
@@ -1140,7 +1176,7 @@ export class Panel {
   applyLocalText(root, path, text, cx) {
     this.rows = fileRows(text);
     if (isMarkdown(path) && this.mdMode === "rendered") {
-      const dir = `${root}/${path}`.replace(/\/[^/]*$/, "");
+      const dir = fullFilePath(root, path).replace(/\/[^/]*$/, "");
       this.blocks = markdownBlocks(text, (src) => pictureFile(src, dir));
       const blocks = this.blocks;
       cx.spawn(async (cx) => {
@@ -1518,7 +1554,7 @@ export class Panel {
     } else {
       this.cancel();
       this.rows = fileRows(liveText);
-      const dir = `${this.root}/${this.open.path}`.replace(/\/[^/]*$/, "");
+      const dir = fullFilePath(this.root, this.open.path).replace(/\/[^/]*$/, "");
       this.blocks = markdownBlocks(
         liveText,
         this.on ? null : (src) => pictureFile(src, dir),
@@ -1578,7 +1614,8 @@ export class Panel {
       }
     } else {
       const readSaveSeq = this.saveSeq;
-      const text = await readTextFile(`${root}/${open.path}`, { on }).catch(
+      const resolvedPath = fullFilePath(root, open.path);
+      const text = await readTextFile(resolvedPath, { on }).catch(
         () => null,
       );
       if (text === null) {
@@ -1598,7 +1635,7 @@ export class Panel {
             this.editorRoot !== root ||
             this.editorPath !== open.path)
         ) {
-          this.syncEditor(root, open.path, text, !on);
+          this.syncEditor(root, open.path, text, !on && !open.path.startsWith("/"));
           if (this.jump && typeof this.jump === "object") {
             this.selectEditorLines(this.jump);
           }
@@ -1616,7 +1653,7 @@ export class Panel {
           isMarkdown(open.path) &&
           (open.view === "changes" ? !this.raw : this.mdMode === "rendered");
         if (drawnNow) {
-          const dir = `${root}/${open.path}`.replace(/\/[^/]*$/, "");
+          const dir = resolvedPath.replace(/\/[^/]*$/, "");
           blocks = markdownBlocks(
             live,
             on ? null : (src) => pictureFile(src, dir),
@@ -2404,7 +2441,7 @@ export class Panel {
       return;
     }
     if (!this.open || !this.root) return;
-    const target = resolveLink(url, `${this.root}/${this.open.path}`, this.root);
+    const target = resolveLink(url, fullFilePath(this.root, this.open.path), this.root);
     if (!target) return;
 
     if (target.path === this.open.path && this.open.view === "files") {
@@ -2594,14 +2631,23 @@ export class Panel {
 
       const pushBlockRow = (
         content,
-        { mt = 0, mb = 0, pt = 0, pb = 0, highlightRow = false } = {},
+        {
+          mt = 0,
+          mb = 0,
+          pt = 0,
+          pb = 0,
+          gutterH = 20,
+          gutterMt = 1,
+          stretch = false,
+          highlightRow = false,
+        } = {},
       ) => {
         const showGutter = this.hoveredBlock === i || picked;
         const gutter = h_flex()
           .id(`block-add-${i}`)
           .w(20)
-          .h(20)
-          .mt(1)
+          .h(gutterH)
+          .mt(gutterMt)
           .flex_none()
           .items_center()
           .justify_center()
@@ -2620,7 +2666,8 @@ export class Panel {
             .id(`block-${i}`)
             .w_full()
             .flex_none()
-            .items_start()
+            .when(!stretch, (e) => e.items_start())
+            .when(stretch, (e) => e.items_stretch())
             .gap(6)
             .mt(mt)
             .mb(mb)
@@ -2632,7 +2679,14 @@ export class Panel {
             .on_hover((over, cx) => this.hoverBlock(i, over, cx))
             .on_mouse_move((_e, cx) => this.dragBlock(i, cx))
             .child(gutter)
-            .child(v_flex().flex_1().min_w(0).text_size(13).child(content)),
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .when(stretch, (e) => e.justify_center())
+                .text_size(13)
+                .child(content),
+            ),
         );
         if (this.revealBlock === i) {
           this.scroll.scroll_to_item(out.length - 1);
@@ -2673,7 +2727,10 @@ export class Panel {
         const joinedPrev = prevVisible && prev.codeGroup === b.codeGroup;
         const joinedNext = nextVisible && next.codeGroup === b.codeGroup;
         const show = untab(b.text.slice(0, 2000)).slice(0, 2000) || " ";
-        const spans = tokenizeLine(show, LANG[b.lang] ?? b.lang ?? "");
+        const spans = tokenizeLine(
+          show,
+          b.lang ? editorLanguage(`x.${b.lang}`) : "",
+        );
         const lineEl = h_flex()
           .w_full()
           .min_w(0)
@@ -2692,6 +2749,8 @@ export class Panel {
           );
         const card = v_flex()
           .w_full()
+          .flex_1()
+          .justify_center()
           .px(10)
           .py(1)
           .border_l(1)
@@ -2708,9 +2767,21 @@ export class Panel {
             joinedPrev ? 0 : 3,
             joinedNext ? 0 : 3,
           );
-          pushBlockRow(quoted, { mt: qPrev ? 0 : 3, mb: qNext ? 0 : 3 });
+          pushBlockRow(quoted, {
+            mt: qPrev ? 0 : 3,
+            mb: qNext ? 0 : 3,
+            gutterH: 18,
+            gutterMt: 0,
+            stretch: true,
+          });
         } else {
-          pushBlockRow(card, { mt: joinedPrev ? 0 : 4, mb: joinedNext ? 0 : 4 });
+          pushBlockRow(card, {
+            mt: joinedPrev ? 0 : 4,
+            mb: joinedNext ? 0 : 4,
+            gutterH: 18,
+            gutterMt: 0,
+            stretch: true,
+          });
         }
         return;
       }
@@ -3092,7 +3163,65 @@ export class Panel {
     return this.loading || this.pending.has("") ? "Loading files…" : "No files";
   }
 
+  consumeOpenRequest(req, cx) {
+    if (!req || !this.root) return false;
+    this.seenOpenReqNonce = req.nonce;
+    setShared("files.open_request", null);
+    let raw = String(req.path ?? "").trim();
+    if (!raw) return false;
+    const h = home?.() || "/home/kurtis";
+    if (raw === "~") raw = h;
+    else if (raw.startsWith("~/")) raw = `${h}/${raw.slice(2)}`;
+
+    const baseDir = req.cwd || this.location().cwd || this.root;
+    const absTarget = raw.startsWith("/") ? raw : `${baseDir}/${raw}`;
+    const segs = [];
+    for (const part of absTarget.split("/")) {
+      if (part === "..") segs.pop();
+      else if (part && part !== ".") segs.push(part);
+    }
+    const cleanAbs = "/" + segs.join("/");
+    const normRoot = this.root.length > 1 ? this.root.replace(/\/+$/, "") : this.root;
+    const prefix = normRoot === "/" ? "/" : `${normRoot}/`;
+    const openPath = cleanAbs.startsWith(prefix) ? cleanAbs.slice(prefix.length) : cleanAbs;
+    if (!openPath) return false;
+
+    // Expand parent directories in the Files tree when inside `this.root`
+    if (!openPath.startsWith("/") && openPath.includes("/")) {
+      const parts = openPath.split("/");
+      let acc = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        acc = acc ? `${acc}/${parts[i]}` : parts[i];
+        this.folders.add(acc);
+      }
+    }
+
+    const lineNum = Number(req.line);
+    const endLineNum = Number(req.endLine || req.line);
+    const linesObj =
+      Number.isFinite(lineNum) && lineNum >= 1
+        ? { from: Math.round(lineNum), to: Math.max(Math.round(lineNum), Math.round(endLineNum || lineNum)) }
+        : null;
+
+    if (this.open) {
+      if (this.history.length >= 50) this.history.shift();
+      this.history.push({
+        path: this.open.path,
+        view: this.open.view,
+        mdMode: this.mdMode,
+        commenting: this.commenting,
+        start: this.start,
+      });
+    }
+    this.show(openPath, "files", cx, {
+      lines: linesObj,
+      keepHistory: Boolean(this.open),
+    });
+    return true;
+  }
+
   render(cx) {
+    this.syncExternalSets();
     const wanted = shared("review-panel.mode");
     if (wanted !== this.seenMode) {
       this.seenMode = wanted;
@@ -3105,6 +3234,27 @@ export class Panel {
         const here = this.location().tab === this.tab;
         if (here && this.recall()) this.fetch(cx);
       }
+    }
+
+    const pendingReq = shared("files.open_request");
+    if (pendingReq && typeof pendingReq === "object" && pendingReq.nonce !== this.seenOpenReqNonce && this.root) {
+      this.consumeOpenRequest(pendingReq, cx);
+    }
+
+    const uploadEvt = shared("files.uploaded_event");
+    if (uploadEvt && typeof uploadEvt === "object" && uploadEvt.nonce !== this.seenUploadNonce && this.root) {
+      this.seenUploadNonce = uploadEvt.nonce;
+      if (uploadEvt.subdir) {
+        const parts = String(uploadEvt.subdir).split("/").filter(Boolean);
+        let acc = "";
+        for (const p of parts) {
+          acc = acc ? `${acc}/${p}` : p;
+          this.folders.add(acc);
+          this.entries.delete(acc);
+        }
+      }
+      this.entries.delete("");
+      this.refresh(cx);
     }
 
     const tabsNow = this.tabs();
@@ -3542,15 +3692,14 @@ export class Panel {
         ),
       );
 
+    const bare = Boolean(props()?.bare);
     return v_flex()
       .id("review")
       .size_full()
       .min_h(0)
-      .rounded(10)
       .overflow_hidden()
       .bg(t.background)
-      .border_1()
-      .border_color(t.border)
+      .when(!bare, (el) => el.rounded(10).border_1().border_color(t.border))
       .text_color(t.foreground)
       .text_size(13)
       .track_focus(this.handle)

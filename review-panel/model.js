@@ -1251,7 +1251,17 @@ export function wrapParagraphBlock(block, maxWidthPx, paraGroup, fontSize = 13) 
     flush();
   }
 
-  if (wrapped.length <= 1) return [block];
+  if (wrapped.length <= 1) {
+    if (!block.listItem) return [block];
+    return [
+      {
+        ...block,
+        text: splitParagraphLines(wrapped.map((w) => w.text))[0] ?? wrapped[0]?.text ?? "",
+        listMarker,
+        listIndent,
+      },
+    ];
+  }
   const balanced = splitParagraphLines(wrapped.map((w) => w.text));
   return wrapped.map((w, k) => {
     const item = {
