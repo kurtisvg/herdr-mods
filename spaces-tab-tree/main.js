@@ -27,6 +27,7 @@ import {
   watchFolder,
   window,
   layout,
+  layoutOptions,
   checking,
 } from "herdr";
 
@@ -209,13 +210,11 @@ function syncSpaceColors(allSpaces) {
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 
 // Subagents without a pane are absent from `agents()`, so fall back to the core
-// terminal status and treat "error" as "blocked". Subagents never show as "done"
-// because they report to their parent, whose own "done" notifies the user.
+// terminal status and treat "error" as "blocked".
 function kidStatus(terminal, listed) {
   const status = listed.get(terminal.address) ?? terminal.status;
   if (status === "error") return "blocked";
-  if (status === "done") return "idle";
-  return status;
+  return status || "idle";
 }
 
 function mostUrgentStatus(statuses) {
@@ -303,6 +302,18 @@ function tabIcon(program, isCurrent, themeColors, size = 13) {
   return image(program.icon).size(size).flex_none();
 }
 
+const EMOJI =
+  /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
+
+function leadingEmoji(name) {
+  return EMOJI.exec(name ?? "")?.[0] ?? null;
+}
+
+function useLetterMarks() {
+  const mode = typeof layoutOptions === "function" ? layoutOptions()?.space_marks : null;
+  return mode === "letter";
+}
+
 function spaceAvatar(name, fill, isWt, isNestedWt) {
   if (isNestedWt) {
     return h_flex()
@@ -326,6 +337,15 @@ function spaceAvatar(name, fill, isWt, isNestedWt) {
       .justify_center()
       .child(svg("mods/workspace-chrome/branch.svg").size(11).text_color("#ffffff"));
   }
+  const emoji = leadingEmoji(name);
+  if (!useLetterMarks()) {
+    return h_flex()
+      .w(15)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill));
+  }
   return h_flex()
     .size(18)
     .flex_none()
@@ -336,7 +356,7 @@ function spaceAvatar(name, fill, isWt, isNestedWt) {
     .text_size(10.5)
     .font_bold()
     .text_color("#ffffff")
-    .child([...(name ?? "")][0]?.toUpperCase() ?? "?");
+    .child(emoji ?? ([...(name ?? "")][0]?.toUpperCase() ?? "?"));
 }
 
 function dropLine(fromIndex, toIndex, themeColors) {
@@ -830,15 +850,18 @@ export default class Spaces extends View {
       .when(!isOpen, (button) => button.child(String(subs.length)));
   }
 
-  subagentRow(entry, tab, node, themeColors, colorMap, listed, shownAddress) {
+  subagentRow(entry, tab, node, themeColors, colorMap, listed, shownAddress, ownTab = null) {
     const { w: space, tree, parent } = entry;
     const { terminal, lines } = node;
     const ownerId = tree && parent ? parent.id : space.id;
     const fill = spaceFill(ownerId, themeColors, colorMap);
     const status = kidStatus(terminal, listed);
     const statusEl = this.tabStatus(themeColors, status);
-    const isShown = terminal.address === shownAddress;
+    const isCurrentTab = Boolean(ownTab && space.active && ownTab.active);
+    const isShown = isCurrentTab || terminal.address === shownAddress;
+    const hovered = Boolean(ownTab && this.hoveredTab === ownTab.id);
     const name =
+      (ownTab?.named ? ownTab.name : null) ||
       terminal.name ||
       terminal.template ||
       terminal.program?.name ||
@@ -855,10 +878,30 @@ export default class Spaces extends View {
       .rounded(6)
       .items_center()
       .cursor_pointer()
-      .when(isShown, (el) => el.bg(themeColors.raised))
+      .when(isCurrentTab, (el) => el.bg(themeColors.selected))
+      .when(!isCurrentTab && isShown, (el) => el.bg(themeColors.raised))
       .when(!isShown, (el) => el.hover((s) => s.bg(themeColors.hover)))
+      .when(Boolean(ownTab), (el) =>
+        el
+          .on_hover((isOn, cx) => {
+            if (isOn) this.hoveredTab = ownTab.id;
+            else if (this.hoveredTab === ownTab.id) this.hoveredTab = null;
+            cx.notify();
+          })
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            openOverlay({
+              mod: "menu",
+              kind: "popup",
+              width: 200,
+              props: { tab: "tab", target: { id: ownTab.id, space: space.id } },
+            });
+          }),
+      )
       .on_click(() => {
-        if (listed.has(terminal.address)) {
+        if (ownTab) {
+          run("tab.select", { id: ownTab.id });
+        } else if (listed.has(terminal.address)) {
           run("pane.focus", { terminal: terminal.address });
         } else {
           run("terminal.peek", { terminal: terminal.address });
@@ -895,6 +938,23 @@ export default class Spaces extends View {
           .text_size(12)
           .text_color(isShown ? themeColors.foreground : themeColors.muted)
           .child(name),
+      )
+      .when(hovered && Boolean(ownTab), (el) =>
+        el.child(
+          div()
+            .id(`sp-tab-close-${ownTab.id}`)
+            .flex_none()
+            .p(2)
+            .rounded(4)
+            .text_color(themeColors.dim)
+            .hover((s) => s.bg(themeColors.hover).text_color(themeColors.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              run("tab.close", { id: ownTab.id });
+            })
+            .child(svg("mods/pane/close.svg").size(11)),
+        ),
       )
       .when(Boolean(statusEl), (el) =>
         el.child(div().ml(6).flex_none().child(statusEl)),
@@ -1376,15 +1436,40 @@ export default class Spaces extends View {
     const drawSpace = (entry, offset) => {
       if (collapsed) {
         if (entry.w.active) this.activeAt = offset;
-        return [this.compact(entry, themeColors)];
+        return [this.compact(entry, themeColors, colorMap)];
       }
       const tabs = entry.w.tabs ?? [];
       const showTabs = tabs.length > 0 && !this.collapsedTabs.has(entry.w.id);
       if (entry.w.active) this.activeAt = offset;
       const tabRows = [];
       if (showTabs) {
+        // Map each terminal to its tab in this space, and determine which child
+        // tabs are already nested underneath a parent tab in the same space so
+        // they show once (nested) instead of both nested AND as a duplicate top row!
+        const tabByTerm = new Map();
+        for (const tab of tabs) {
+          for (const p of panesByTab.get(tab.id) ?? []) {
+            if (p.terminal && !tabByTerm.has(p.terminal)) {
+              tabByTerm.set(p.terminal, tab);
+            }
+          }
+        }
+        const subsByTab = new Map();
+        const nestedAddrs = new Set();
         for (const tab of tabs) {
           const subs = tabSubagents(termIndex, panesByTab.get(tab.id) ?? []);
+          subsByTab.set(tab.id, subs);
+          for (const node of subs) nestedAddrs.add(node.terminal.address);
+        }
+
+        for (const tab of tabs) {
+          const tPanes = panesByTab.get(tab.id) ?? [];
+          const isNestedChildTab =
+            tPanes.length > 0 &&
+            tPanes.every((p) => p.terminal && nestedAddrs.has(p.terminal));
+          if (isNestedChildTab) continue;
+
+          const subs = subsByTab.get(tab.id) ?? [];
           if (entry.w.active && tab.active) {
             this.activeAt = offset + 1 + tabRows.length;
           }
@@ -1401,7 +1486,11 @@ export default class Spaces extends View {
           );
           if (!this.collapsedSubagents.has(tab.id)) {
             for (const node of subs) {
-              if (node.terminal.address === shownAddress) {
+              const ownTab = tabByTerm.get(node.terminal.address) ?? null;
+              if (
+                node.terminal.address === shownAddress ||
+                (ownTab && entry.w.active && ownTab.active)
+              ) {
                 this.activeAt = offset + 1 + tabRows.length;
               }
               tabRows.push(
@@ -1413,6 +1502,7 @@ export default class Spaces extends View {
                   colorMap,
                   listed,
                   shownAddress,
+                  ownTab,
                 ),
               );
             }
@@ -1487,7 +1577,8 @@ export default class Spaces extends View {
 
   // Render unusual git details after a space's name ("herdr · spike ↑2 ↓1").
   // Omit the repo or branch when the space name already matches it, and omit
-  // main and master. When space is tight, the name and git tail shrink proportionally.
+  // main and master. Give `gitTail` a high `flex_shrink` weight so the branch
+  // tail truncates first while the space name stays readable in full!
   gitTail(gitInfo, tree, name, themeColors) {
     const raw = gitInfo.branch ?? "detached";
     const same = (value) => value.toLowerCase() === name.toLowerCase();
@@ -1496,12 +1587,14 @@ export default class Spaces extends View {
     const whereText = [repo, branch].filter(Boolean).join(" \u00b7 ");
     return h_flex()
       .flex_auto()
-      .min_w(whereText ? SIDE_MIN : 0)
+      .flex_shrink(1000)
+      .min_w(whereText ? 36 : 0)
       .gap(5)
       .justify_end()
       .items_center()
       .text_size(11.5)
       .text_color(themeColors.dim)
+      .tooltip(whereText || null)
       .when(Boolean(whereText), (el) =>
         el.child(div().min_w(0).truncate().child(whereText)),
       )
@@ -1553,6 +1646,8 @@ export default class Spaces extends View {
       cx.notify();
     };
     const avatar = spaceAvatar(space.name, fill, isWt, isNestedWt);
+    const emoji = !isWt && !isNestedWt ? leadingEmoji(space.name) : null;
+    const displayName = emoji && !useLetterMarks() ? space.name.slice(emoji.length).trimStart() : space.name;
     const hasUrgentStatus =
       space.status === "working" ||
       space.status === "blocked" ||
@@ -1619,8 +1714,10 @@ export default class Spaces extends View {
           .child(
             div()
               .flex_initial()
+              .flex_shrink(1)
               .min_w(SIDE_MIN)
               .truncate()
+              .tooltip(space.name)
               .when(isNestedWt, (el) => el.text_size(12.5).font_medium())
               .when(isActive && !isNestedWt, (el) => el.font_medium())
               .text_color(
@@ -1628,7 +1725,7 @@ export default class Spaces extends View {
                   ? themeColors.foreground
                   : themeColors.muted,
               )
-              .child(space.name),
+              .child(displayName || space.name),
           )
           .child(
             gitInfo
@@ -1698,7 +1795,14 @@ export default class Spaces extends View {
       .child(h_flex().flex_1().min_w(0).pt(2).items_center().child(pill));
   }
 
-  compact({ w: space, i }, themeColors) {
+  compact({ w: space }, themeColors, colorMap) {
+    const fill = spaceFill(space, themeColors, colorMap ?? {});
+    const emoji = leadingEmoji(space.name);
+    const mark = useLetterMarks()
+      ? spaceAvatar(space.name, fill, false, false)
+      : emoji
+        ? div().text_size(14).child(emoji)
+        : div().size(12).rounded(4).bg(fill).opacity(space.active ? 1 : 0.75);
     return railCell(
       h_flex()
         .id(`space-${space.id}`)
@@ -1711,15 +1815,14 @@ export default class Spaces extends View {
         .when(space.active, (el) => el.bg(themeColors.selected))
         .when(!space.active, (el) => el.hover((s) => s.bg(themeColors.hover)))
         .on_click(() => run("space.select", { id: space.id }))
-        .child(
-          div()
-            .text_color(space.active ? themeColors.foreground : themeColors.muted)
-            .child(String(i + 1)),
-        )
+        .on_mouse_down("right", () => this.menu(space))
+        .tooltip(space.name)
+        .child(mark)
         .child(
           div()
             .absolute()
-            .right(5)
+            .right(2)
+            .text_size(10)
             .text_color(tone(themeColors, space.status))
             .child(glyph(space.status)),
         ),
