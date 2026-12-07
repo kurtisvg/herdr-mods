@@ -135,14 +135,11 @@ function tabLabel(tab, agent, lead, many) {
 }
 
 // Sub-agents without a pane are absent from `agents()`, so fall back to the
-// core terminal status and treat "error" as "blocked". Sub-agents never show
-// as "done" because they report to their parent, whose own "done" notifies
-// the user.
+// core terminal status and treat "error" as "blocked".
 function kidStatus(terminal, listed) {
   const status = listed.get(terminal.address) ?? terminal.status;
   if (status === "error") return "blocked";
-  if (status === "done") return "idle";
-  return status;
+  return status || "idle";
 }
 
 function currentSort() {
@@ -576,7 +573,11 @@ export default class Agents extends View {
       .items_center()
       .gap(4)
       .hover((style) => style.bg(colors.hover))
-      .on_click(() => run("pane.focus", { pane: agent.pane }))
+      .on_click(() =>
+        agent.pane
+          ? run("pane.focus", { pane: agent.pane })
+          : run("terminal.peek", { terminal: agent.address }),
+      )
       .child(
         div()
           .flex_1()
@@ -596,7 +597,7 @@ export default class Agents extends View {
       );
   }
 
-  agentRow(colors, agent, subs, viewState) {
+  agentRow(colors, agent, viewState) {
     const { byPriority, labels, now, tabCounts, worktrees } = viewState;
     const iconEl = programIcon(agent.program, 16, colors.foreground);
     const machine = machineOf(agent.address);
@@ -631,20 +632,12 @@ export default class Agents extends View {
         else if (this.hovered === agent.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: agent.pane }))
-      .when(Boolean(iconEl), (row) =>
-        row.child(
-          div()
-            .id(`agent-fold-${agent.address}`)
-            .when(subs.length > 0, (iconWrap) =>
-              iconWrap.on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.toggleFold(agent.address, cx);
-              }),
-            )
-            .child(iconEl),
-        ),
+      .on_click(() =>
+        agent.pane
+          ? run("pane.focus", { pane: agent.pane })
+          : run("terminal.peek", { terminal: agent.address }),
       )
+      .when(Boolean(iconEl), (row) => row.child(iconEl))
       .child(
         v_flex()
           .flex_1()
@@ -667,9 +660,6 @@ export default class Agents extends View {
                   .line_height(1.2)
                   .text_color(isIdle ? colors.muted : colors.foreground)
                   .child(name),
-              )
-              .when(subs.length > 0, (line) =>
-                line.child(this.foldButton(colors, agent, subs)),
               )
               .when(isHovered, (line) =>
                 line.child(this.pinButton(colors, agent)),
@@ -805,16 +795,34 @@ export default class Agents extends View {
       );
   }
 
-  headerBar(colors, sort) {
+  headerBar(colors, sort, totalCount, needsCount) {
     return h_flex()
       .px(16)
-      .h(41)
-      .pt(14)
-      .pb(5)
+      .h(34)
+      .pt(6)
+      .pb(2)
       .flex_none()
       .items_center()
       .justify_between()
-      .child(div().text_size(11.5).font_medium().text_color(colors.dim).child("Agents"))
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .text_size(11.5)
+          .font_medium()
+          .text_color(colors.dim)
+          .child("Agents")
+          .when(totalCount > 0, (el) =>
+            el.child(div().text_color(colors.dim).opacity(0.8).child(String(totalCount))),
+          )
+          .when(needsCount > 0, (el) =>
+            el.child(
+              div()
+                .text_color(colors.blocked)
+                .child(`${needsCount} ${needsCount === 1 ? "needs" : "need"} you`),
+            ),
+          ),
+      )
       .child(
         div()
           .id("ag-sort")
@@ -849,37 +857,55 @@ export default class Agents extends View {
     this.listed = new Map(list.map((agent) => [agent.address, agent.status]));
     const allTerminals = terminals();
     this.migratePins(allTerminals);
-    this.track(list, now);
 
-    // Cache each agent's live sub-agent tree once per render. A kept sub-agent
-    // (one with a pane) also appears in `agents()`, so hide its top-level row
-    // when a parent's tree already displays it unless it is pinned.
-    const trees = new Map(
-      list.map((agent) => [agent.address, this.tree(allTerminals, agent.address)]),
-    );
-    const nested = new Set(
-      collapsed
-        ? []
-        : list.flatMap((agent) =>
-            (trees.get(agent.address) ?? []).map((node) => node.terminal.address),
-          ),
-    );
-    list = list.filter((agent) => agent.pinned || !nested.has(agent.address));
+    // Flatten live subagents into the main agents list so every agent & subagent
+    // appears independently under its own status section (Working / Done / Idle)
+    // instead of nesting under its parent!
+    const agentByAddr = new Map(list.map((a) => [a.address, a]));
+    const termByAddr = new Map(allTerminals.map((tm) => [tm.address, tm]));
+    const rootAncestorAgent = (terminal) => {
+      const seen = new Set([terminal.address]);
+      let cur = terminal.parent;
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (agentByAddr.has(cur)) return agentByAddr.get(cur);
+        cur = termByAddr.get(cur)?.parent;
+      }
+      return null;
+    };
+    const flatSubs = [];
+    for (const tm of allTerminals) {
+      if (tm.state !== "live" || !tm.parent || this.listed.has(tm.address)) continue;
+      const ancestor = rootAncestorAgent(tm);
+      if (!ancestor) continue;
+      flatSubs.push({
+        address: tm.address,
+        pane: null,
+        space: ancestor.space,
+        space_name: ancestor.space_name,
+        tab: null,
+        tab_index: ancestor.tab_index,
+        tab_name: tm.name || tm.template || tm.program?.name || tm.address,
+        status: kidStatus(tm, this.listed),
+        app: tm.report?.app ?? null,
+        program: tm.program,
+        title: tm.title || "",
+        seq: tm.seq ?? 0,
+        pinned: Boolean(tm.pinned),
+        focused: tm.address === shownAddress,
+        isSubagent: true,
+        subName: tm.name || tm.template || tm.program?.name || tm.address,
+      });
+    }
+    list = [...list, ...flatSubs];
+    this.track(list, now);
 
     const tabCounts = new Map();
     for (const agent of list) {
-      tabCounts.set(agent.tab, (tabCounts.get(agent.tab) ?? 0) + 1);
+      if (agent.tab) tabCounts.set(agent.tab, (tabCounts.get(agent.tab) ?? 0) + 1);
     }
 
-    const urgency = new Map(
-      list.map((agent) => {
-        const subRanks = (trees.get(agent.address) ?? []).map(
-          (node) => RANK[kidStatus(node.terminal, this.listed)] ?? 0,
-        );
-        return [agent.address, Math.max(this.rank(agent), ...subRanks)];
-      }),
-    );
-    const rankOf = (agent) => urgency.get(agent.address);
+    const rankOf = (agent) => this.rank(agent);
     if (byPriority) {
       list = [...list].sort(
         (x, y) =>
@@ -892,7 +918,7 @@ export default class Agents extends View {
     const pinned = list.filter((agent) => agent.pinned);
     const rest = list.filter((agent) => !agent.pinned);
     list = [...pinned, ...rest];
-    setAgentOrder(list.map((agent) => agent.address));
+    setAgentOrder(list.filter((agent) => agent.pane).map((agent) => agent.address));
 
     let rows;
     if (collapsed) {
@@ -914,6 +940,7 @@ export default class Agents extends View {
           : {};
       const labels = new Map(
         list.map((agent) => {
+          if (agent.isSubagent) return [agent.address, agent.subName];
           const tab = tabs.get(agent.tab);
           const many = tabCounts.get(agent.tab) > 1;
           return [agent.address, tabLabel(tab, agent, leads.get(agent.tab), many)];
@@ -921,24 +948,12 @@ export default class Agents extends View {
       );
 
       const viewState = { byPriority, labels, now, tabCounts, worktrees };
-      const rowsForAgent = (agent) => {
-        const subs = trees.get(agent.address) ?? [];
-        const mainRow = this.agentRow(colors, agent, subs, viewState);
-        if (this.folded.has(agent.address)) return [mainRow];
-        return [
-          mainRow,
-          ...subs.map((node) =>
-            this.subRow(colors, node, shownAddress, byPriority),
-          ),
-        ];
-      };
-
       const groups = this.buildGroups(pinned, rest, byPriority, rankOf, worktrees);
       rows = groups.flatMap((group) => [
         this.groupHeader(colors, group, byPriority),
         ...(this.folded.has(group.id)
           ? []
-          : group.members.flatMap(rowsForAgent)),
+          : group.members.map((agent) => this.agentRow(colors, agent, viewState))),
       ]);
     }
 
@@ -946,14 +961,20 @@ export default class Agents extends View {
       "No agent status yet. Agents show up here when they report their " +
       "status. Older versions and agents inside tmux may not.";
 
+    const bare = Boolean(props()?.bare);
+    const needsCount = !byPriority
+      ? list.filter((agent) => agent.status === "blocked").length
+      : 0;
+
     return v_flex()
       .size_full()
       .min_h(0)
       .bg(colors.chrome)
-      .border_t(1)
-      .border_color(colors.border)
+      .when(!bare, (panel) => panel.border_t(1).border_color(colors.border))
       .text_size(13)
-      .when(!collapsed, (panel) => panel.child(this.headerBar(colors, sort)))
+      .when(!collapsed, (panel) =>
+        panel.child(this.headerBar(colors, sort, list.length, needsCount)),
+      )
       .when(list.length === 0 && !collapsed, (panel) =>
         panel.child(
           div().px(12).text_size(12).text_color(colors.dim).child(emptyNotice),
