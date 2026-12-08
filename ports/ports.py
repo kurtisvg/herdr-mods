@@ -133,12 +133,24 @@ def linux_proc_info(pid):
     return comm, cmdline, cwd
 
 
-def find_terminal_linux(pid, pid_to_term, ppid_cache):
+def is_shared_service(cmdline):
+    parts = cmdline.split()
+    if not parts:
+        return False
+    exe = os.path.basename(parts[0]).lower()
+    return exe == "opencode" and "serve" in parts[1:] and "--service" in parts[1:]
+
+
+def find_terminal_linux(pid, pid_to_term, ppid_cache, proc_cache):
     cur = pid
     seen = set()
     while cur > 1 and cur not in seen:
         if cur in pid_to_term:
             return pid_to_term[cur]
+        if cur not in proc_cache:
+            proc_cache[cur] = linux_proc_info(cur)
+        if is_shared_service(proc_cache[cur][1]):
+            return None
         seen.add(cur)
         cur = linux_ppid(cur, ppid_cache)
     return None
@@ -163,11 +175,12 @@ def discover_linux(pid_to_term):
             if pid not in proc_cache:
                 proc_cache[pid] = linux_proc_info(pid)
             comm, cmdline, cwd = proc_cache[pid]
-            terminal = find_terminal_linux(pid, pid_to_term, ppid_cache)
+            terminal = find_terminal_linux(pid, pid_to_term, ppid_cache, proc_cache)
 
         is_system = (
             port in SYSTEM_PORTS
             or comm.lower() in SYSTEM_PROCESSES
+            or is_shared_service(cmdline)
             or (uid == 0 and terminal is None and my_uid != 0)
         )
         entry = {
