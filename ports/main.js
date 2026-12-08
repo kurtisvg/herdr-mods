@@ -23,7 +23,6 @@ import {
   placement,
   props,
   readTextFile,
-  run,
   setShared,
   shared,
   spaces,
@@ -261,13 +260,6 @@ export default class PortsView extends View {
     });
   }
 
-  focusTerminal(address) {
-    if (!address) return;
-    run("pane.focus", { terminal: address });
-    const overlayId = props()?.overlay;
-    if (overlayId) closeOverlay(overlayId);
-  }
-
   renderPill() {
     const visible = this.items().filter((i) => !i.system);
     if (!visible.length) return div();
@@ -401,22 +393,6 @@ export default class PortsView extends View {
           .gap(4)
           .items_center()
           .flex_none()
-          .when(Boolean(item.terminal), (el) =>
-            el.child(
-              div()
-                .id(`${rowId}-term`)
-                .px(7)
-                .py(3)
-                .rounded(4)
-                .text_size(11.5)
-                .text_color(colors.dim)
-                .cursor_pointer()
-                .hover((s) => s.bg(colors.background).text_color(colors.foreground))
-                .tooltip("Focus owning terminal")
-                .on_click(() => this.focusTerminal(item.terminal))
-                .child("Tab"),
-            ),
-          )
           .child(
             div()
               .id(`${rowId}-copy`)
