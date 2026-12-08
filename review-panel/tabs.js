@@ -49,6 +49,19 @@ function findReviewNode(node) {
   return null;
 }
 
+// Matches a ports block inside the side panel stack.
+function findPortsNode(node) {
+  if (!node) return null;
+  if (node.content?.mod === "ports" || node.id === "ports") {
+    return node;
+  }
+  for (const child of node.children ?? []) {
+    const found = findPortsNode(child);
+    if (found) return found;
+  }
+  return null;
+}
+
 // Strips leading agent status glyphs while keeping an opening bracket or quote.
 function cleanTitle(title) {
   return (title ?? "")
@@ -178,30 +191,51 @@ function resolvePanelState(root) {
   const baseModes = Array.isArray(configured) ? configured : ["files", "changes"];
   const reviewNode = findReviewNode(body ?? panel);
   const hasReview = Boolean(reviewNode);
-  const enabled = hasReview
-    ? [...baseModes.filter((m) => m === "files" || m === "changes"), "comments"]
-    : baseModes;
+  const portsNode = findPortsNode(body ?? panel);
+  const hasPorts = Boolean(portsNode);
+  const enabled = [
+    ...(hasReview
+      ? [...baseModes.filter((m) => m === "files" || m === "changes"), "comments"]
+      : baseModes),
+    ...(hasPorts ? ["ports"] : []),
+  ];
 
   const activeStackChild = body?.active ?? body?.children?.[0]?.id;
+  const panelVisible = Boolean(panel) && !panel.hidden;
+  const portsShown =
+    hasPorts &&
+    panelVisible &&
+    (!body || body.type !== "stack" || activeStackChild === portsNode.id);
   const reviewShown =
     hasReview &&
-    Boolean(panel) &&
-    !panel.hidden &&
+    panelVisible &&
     (!body || body.type !== "stack" || activeStackChild === reviewNode.id);
 
   const sharedMode = shared("review-panel.mode");
   let activeMode = null;
-  if (hasReview) {
+  if (portsShown) {
+    activeMode = "ports";
+  } else if (hasReview) {
     if (reviewShown) {
-      activeMode = enabled.includes(sharedMode) ? sharedMode : "changes";
+      activeMode =
+        sharedMode && sharedMode !== "ports" && enabled.includes(sharedMode)
+          ? sharedMode
+          : "changes";
     }
-  } else if (panel && !panel.hidden) {
+  } else if (panelVisible) {
     activeMode = body?.active ?? null;
   }
 
   const applyMode = (want) => {
     if (!want) {
       run("layout.hide", { id: "panel" });
+      return;
+    }
+    if (want === "ports" && hasPorts) {
+      if (body?.type === "stack" && body.active !== portsNode.id) {
+        run("layout.select", { stack: "panel-body", child: portsNode.id });
+      }
+      if (panel?.hidden) run("layout.show", { id: "panel" });
       return;
     }
     if (hasReview) {
@@ -373,7 +407,12 @@ export class Tabs {
         .on_click(action)
         .child(content);
 
-    const panelButton = (id, text, icon) => {
+    const openPortCount = (() => {
+      const items = shared("ports.discovered")?.items;
+      return Array.isArray(items) ? items.filter((item) => !item.system).length : 0;
+    })();
+
+    const panelButton = (id, text, icon, badge = 0) => {
       const on = activeMode === id;
       return h_flex()
         .id(`panel-${id}`)
@@ -390,7 +429,19 @@ export class Tabs {
         .on_mouse_down("left", stop)
         .on_click(() => applyMode(on ? null : id))
         .child(svg(icon).size(14))
-        .child(text);
+        .child(text)
+        .when(badge > 0, (el) =>
+          el.child(
+            div()
+              .px(5)
+              .rounded(4)
+              .bg(on ? palette.hover : palette.raised)
+              .text_size(10.5)
+              .font_medium()
+              .text_color(palette.accent)
+              .child(String(badge)),
+          ),
+        );
     };
 
     const allPanes = panes();
@@ -637,6 +688,9 @@ export class Tabs {
           )
           .when(enabled.includes("comments"), (el) =>
             el.child(panelButton("comments", "Comments", "mods/review-panel/review.svg")),
+          )
+          .when(enabled.includes("ports"), (el) =>
+            el.child(panelButton("ports", "Ports", "mods/ports/ports.svg", openPortCount)),
           )
           .when(Boolean(win?.buttons), (el) => {
             const isWindows = win.platform === "windows";

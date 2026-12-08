@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "Ports",
+  "overlay": { "kind": "dialog", "width": 540, "height": 440 }
+}
