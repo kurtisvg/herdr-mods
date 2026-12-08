@@ -97,6 +97,22 @@ function shortCwd(cwd) {
   return cwd.replace(/^\/home\/[^/]+/, "~").replace(/^\/Users\/[^/]+/, "~");
 }
 
+// Shortens the executable path in a command string so the primary label reads
+// like `opencode serve --service` or `node docs-hugo/scripts/serve.mjs` instead
+// of a raw `/proc/<pid>/comm` thread name like `MainThread`.
+function formatCommandTitle(item) {
+  const cmd = typeof item?.command === "string" ? item.command.trim() : "";
+  if (cmd) {
+    const spaceIdx = cmd.indexOf(" ");
+    const exe = spaceIdx === -1 ? cmd : cmd.slice(0, spaceIdx);
+    const rest = spaceIdx === -1 ? "" : cmd.slice(spaceIdx);
+    const base = exe.includes("/") ? exe.slice(exe.lastIndexOf("/") + 1) : exe;
+    const clean = `${base || exe}${rest}`.trim();
+    if (clean) return clean;
+  }
+  return item?.process || "server";
+}
+
 function tabInfoByTerminal() {
   const tabNames = new Map(
     spaces()
@@ -262,7 +278,7 @@ export default class PortsView extends View {
         ? `Port ${visible[0].port}`
         : `${visible.length} ports`;
     const tooltip = visible
-      .map((i) => `:${i.port} (${i.process})`)
+      .map((i) => `:${i.port} (${formatCommandTitle(i)})`)
       .join(", ")
       .slice(0, 300);
 
@@ -296,13 +312,11 @@ export default class PortsView extends View {
   renderRow(item, termInfo, colors) {
     const url = resolvePortUrl(item.machine, item.port, props());
     const owner = item.terminal ? termInfo.get(item.terminal) : null;
+    const title = formatCommandTitle(item);
     const subtitleParts = [];
     if (item.machine) subtitleParts.push(item.machine);
     if (owner?.tabName) subtitleParts.push(owner.tabName);
     else if (item.cwd) subtitleParts.push(shortCwd(item.cwd));
-    if (item.command && item.command !== item.process) {
-      subtitleParts.push(item.command);
-    }
     const subtitle = subtitleParts.join(" · ");
     const rowId = `port-${item.machine ?? "local"}-${item.port}`;
 
@@ -330,12 +344,15 @@ export default class PortsView extends View {
           .child(`:${item.port}`),
       )
       .child(
-        // Process + tab/cwd/command details
+        // Command + tab/cwd details
         v_flex()
           .flex_1()
           .min_w(0)
           .gap(2)
           .cursor_pointer()
+          .when(Boolean(item.command && item.command !== title), (el) =>
+            el.tooltip(item.command),
+          )
           .on_click((_ev, cx) => this.openPort(item, cx))
           .child(
             h_flex()
@@ -347,13 +364,14 @@ export default class PortsView extends View {
                   .font_medium()
                   .text_color(colors.foreground)
                   .truncate()
-                  .child(item.process || "server"),
+                  .child(title),
               )
               .when(item.bind && item.bind !== "127.0.0.1" && item.bind !== "::1", (el) =>
                 el.child(
                   div()
                     .text_size(11)
                     .text_color(colors.dim)
+                    .flex_none()
                     .child(item.bind),
                 ),
               ),

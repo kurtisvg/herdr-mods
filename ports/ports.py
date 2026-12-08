@@ -122,6 +122,8 @@ def linux_proc_info(pid):
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
         parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
         cmdline = " ".join(parts)[:240]
+        if parts and (not comm or comm.lower() in {"mainthread", "main"}):
+            comm = os.path.basename(parts[0]) or comm
     except OSError:
         pass
     try:
