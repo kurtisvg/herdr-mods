@@ -213,6 +213,20 @@ export function shortQuote(quote) {
 
 export const stateOf = (c) => c.state ?? "draft";
 
+// Sorts comments (optionally filtered to one `path`) with open/draft comments
+// before resolved ones.
+export function partitionComments(comments, path = null) {
+  const list = path ? comments.filter((c) => c.path === path) : comments;
+  const sorted = sortComments(list);
+  const open = [];
+  const resolved = [];
+  for (const c of sorted) {
+    if (stateOf(c) === "resolved") resolved.push(c);
+    else open.push(c);
+  }
+  return { open, resolved, ordered: [...open, ...resolved] };
+}
+
 // Comments sent on the next Submit: drafts, follow-ups, and reopened comments.
 export const unsent = (comments) =>
   comments.filter(
@@ -468,6 +482,25 @@ export function samePanel(saved, now) {
 // ---------------------------------------------------------------- markdown
 
 export const isMarkdown = (path) => /\.(md|markdown|mdx)$/i.test(path ?? "");
+
+export const FILE_MODES = ["comment", "edit", "comments"];
+
+// Picks the per-file view mode in Files ("comment" | "edit" | "comments"),
+// migrating legacy `{ mdMode, commenting }` records when present.
+export function resolveFileMode(saved, path, hasComments = false) {
+  if (saved) {
+    if (FILE_MODES.includes(saved.fileMode)) return saved.fileMode;
+    if (isMarkdown(path)) {
+      if (saved.mdMode === "edit") return "edit";
+      if (saved.mdMode === "rendered" || saved.mdMode === "comment") {
+        return "comment";
+      }
+    } else if (typeof saved.commenting === "boolean") {
+      return saved.commenting ? "comment" : "edit";
+    }
+  }
+  return isMarkdown(path) || hasComments ? "comment" : "edit";
+}
 
 // FNV-1a hash used to key rendered markdown blocks by text.
 export function textKey(text) {

@@ -13,6 +13,7 @@ import {
   locate,
   outdated,
   sortComments,
+  partitionComments,
   shortQuote,
   formatReview,
   stateOf,
@@ -29,6 +30,7 @@ import {
   adoptable,
   attach,
   isMarkdown,
+  resolveFileMode,
   parseFrontmatter,
   markdownBlocks,
   wrapParagraphBlock,
@@ -2269,4 +2271,52 @@ test("markdownBlocks and splitMarkdown emit frontmatter without shifting later l
     onlyFm.map((s) => s.kind),
     ["frontmatter"],
   );
+});
+
+test("partitionComments sorts open comments before resolved and optionally filters by path", () => {
+  const comments = [
+    { id: "c1", path: "b.js", from: 10, state: "resolved" },
+    { id: "c2", path: "a.md", from: 5, state: "open" },
+    { id: "c3", path: "a.md", from: 2, state: "resolved" },
+    { id: "c4", path: "a.md", from: 1 },
+  ];
+  const all = partitionComments(comments);
+  assert.deepEqual(
+    all.open.map((c) => c.id),
+    ["c4", "c2"],
+  );
+  assert.deepEqual(
+    all.resolved.map((c) => c.id),
+    ["c3", "c1"],
+  );
+  assert.deepEqual(
+    all.ordered.map((c) => c.id),
+    ["c4", "c2", "c3", "c1"],
+  );
+
+  const onlyMd = partitionComments(comments, "a.md");
+  assert.deepEqual(
+    onlyMd.ordered.map((c) => c.id),
+    ["c4", "c2", "c3"],
+  );
+  assert.deepEqual(
+    onlyMd.resolved.map((c) => c.id),
+    ["c3"],
+  );
+});
+
+test("resolveFileMode picks defaults and migrates legacy mdMode/commenting records", () => {
+  assert.equal(resolveFileMode(null, "README.md", false), "comment");
+  assert.equal(resolveFileMode(null, "app.js", false), "edit");
+  assert.equal(resolveFileMode(null, "app.js", true), "comment");
+
+  assert.equal(resolveFileMode({ fileMode: "comments" }, "app.js", false), "comments");
+  assert.equal(resolveFileMode({ fileMode: "edit" }, "README.md", true), "edit");
+
+  // Legacy saved state migration
+  assert.equal(resolveFileMode({ mdMode: "rendered" }, "README.md", false), "comment");
+  assert.equal(resolveFileMode({ mdMode: "comment" }, "README.md", false), "comment");
+  assert.equal(resolveFileMode({ mdMode: "edit" }, "README.md", false), "edit");
+  assert.equal(resolveFileMode({ commenting: true }, "app.js", false), "comment");
+  assert.equal(resolveFileMode({ commenting: false }, "app.js", true), "edit");
 });

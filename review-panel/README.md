@@ -3,9 +3,10 @@
 Provides an improved files panel that allows commenting on files and improves markdown
 rendering.
 
-- **Files:** Auto-saved local code editing (`Cmd-S` or blur flushes immediately),
-  rendered markdown with local pictures and Mermaid diagrams, and a **Comment** toggle
-  for inline threads.
+- **Files:** Consistent **Comment / Edit / All comments** switcher for every file:
+  rendered markdown with local pictures and Mermaid diagrams, auto-saved local code
+  editing (`Cmd-S` or blur flushes immediately), and a per-file comment list with
+  click-to-jump and bulk delete.
 - **Changes:** Syntax-colored diffs (**Preview / Diff** for markdown) and a bottom
   commit bar (`git add -A` + `git commit`).
 - **Comments:** Click or drag lines or markdown blocks (`Cmd-Enter` to add), then

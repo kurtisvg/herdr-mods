@@ -1,9 +1,9 @@
 // The Files | Changes | Comments side panel.
 //
 // Inspects the git repository of the focused pane, or its folder outside git:
-//   Files     every file: markdown rendered with pictures and diagrams
-//             (Preview / Edit / Comment), other files in Herdr's Editor with
-//             auto-save (Edit / Comment; Read on remote spaces)
+//   Files     every file: markdown rendered with pictures and diagrams, other
+//             files in Herdr's Editor with auto-save
+//             (Comment / Edit / All comments; Read on remote spaces)
 //   Changes   uncommitted files as syntax-colored, commentable diffs, plus Commit
 //   Comments  every comment on this tab, open ones first
 //
@@ -59,6 +59,7 @@ import {
   locate,
   outdated,
   sortComments,
+  partitionComments,
   formatReview,
   stateOf,
   unsent,
@@ -73,6 +74,7 @@ import {
   adoptable,
   attach,
   isMarkdown,
+  resolveFileMode,
   markdownBlocks,
   wrapParagraphBlock,
   bareFences,
@@ -337,7 +339,8 @@ export class Panel {
     this.hasText = false;
     this.unfolded = new Set();
     this.raw = localStorage.getItem("raw") === "1";
-    this.mdMode = "rendered"; // "rendered" | "edit" | "comment" in Files
+    this.fileMode = "comment"; // "comment" | "edit" | "comments" in Files
+    this.confirmDeleteAll = null;
     this.blocks = null;
     this.shownTexts = new WeakMap(); // block -> { text, key }, see shownText
     this.frontmatterOpen = true;
@@ -369,7 +372,6 @@ export class Panel {
     this.savedTimer = null;
     this.copied = false;
     this.copiedTimer = null;
-    this.commenting = false;
     this.history = [];
     this.revealRow = null;
     this.revealBlock = null;
@@ -796,6 +798,7 @@ export class Panel {
     this.tab = tab;
     if (this.editing || this.replying) this.cancel();
     this.status = null;
+    this.confirmDeleteAll = null;
     this.unfolded = new Set();
     this.note.set_value(this.mine()?.note ?? "");
     this.returning = !stays;
@@ -979,6 +982,7 @@ export class Panel {
   setMode(mode, cx) {
     if (this.open) this.shut();
     this.history = [];
+    this.confirmDeleteAll = null;
     this.mode = mode;
     this.seenMode = mode;
     localStorage.setItem("mode", mode);
@@ -1175,7 +1179,7 @@ export class Panel {
 
   applyLocalText(root, path, text, cx) {
     this.rows = fileRows(text);
-    if (isMarkdown(path) && this.mdMode === "rendered") {
+    if (isMarkdown(path) && this.fileMode === "comment") {
       const dir = fullFilePath(root, path).replace(/\/[^/]*$/, "");
       this.blocks = markdownBlocks(text, (src) => pictureFile(src, dir));
       const blocks = this.blocks;
@@ -1273,8 +1277,7 @@ export class Panel {
       ctx: this.ctx,
       path: this.open.path,
       view: this.open.view,
-      mdMode: this.mdMode,
-      commenting: this.commenting,
+      fileMode: this.fileMode,
       start: this.start,
     });
   }
@@ -1295,14 +1298,14 @@ export class Panel {
     if (this.mode === "comments") return false;
     const changed = this.files.some((f) => f.path === kept.path);
     if (this.mode === "changes" && !changed) return false;
+    const hasComments = this.comments().some((c) => c.path === kept.path);
     this.open = { path: kept.path, view: this.mode };
     if (kept.view === this.mode) {
-      this.mdMode = kept.mdMode;
-      this.commenting = kept.commenting;
+      this.fileMode = resolveFileMode(kept, kept.path, hasComments);
       this.start = kept.start;
     } else {
       // The page and the view state belong to the mode that set them.
-      this.commenting = this.comments().some((c) => c.path === kept.path);
+      this.fileMode = resolveFileMode(null, kept.path, hasComments);
     }
     this.jump = "top";
     return true;
@@ -1351,8 +1354,8 @@ export class Panel {
     this.headBlock = null;
     this.hoveredBlock = null;
     if (this.pick && !this.hasText) this.cancel();
-    this.commenting = false;
-    this.mdMode = "rendered";
+    this.fileMode = "comment";
+    this.confirmDeleteAll = null;
   }
 
   // Closes the open file because the user closed it. The tab does not show it
@@ -1372,8 +1375,7 @@ export class Panel {
       comment = null,
       lines = null,
       keepHistory = false,
-      mdMode = "rendered",
-      commenting = null,
+      fileMode = null,
       start = 0,
     } = {},
   ) {
@@ -1386,10 +1388,10 @@ export class Panel {
       localStorage.setItem("mode", target);
       setShared("review-panel.mode", target);
     }
+    const hasComments =
+      Boolean(comment) || this.comments().some((c) => c.path === path);
     this.open = { path, view: target };
-    this.commenting =
-      commenting ?? (Boolean(comment) || this.comments().some((c) => c.path === path));
-    this.mdMode = mdMode;
+    this.fileMode = fileMode ?? resolveFileMode(null, path, hasComments);
     this.start = start;
     this.jump = lines ?? comment ?? "top";
     this.saveViews();
@@ -1419,8 +1421,7 @@ export class Panel {
     }
     this.show(prev.path, prev.view, cx, {
       keepHistory: true,
-      mdMode: prev.mdMode,
-      commenting: prev.commenting,
+      fileMode: prev.fileMode,
       start: prev.start,
     });
   }
@@ -1500,70 +1501,68 @@ export class Panel {
     this.head = head;
     this.start = Math.floor(anchor / PAGE) * PAGE;
     this.select();
-    this.revealRow = anchor;
+    if (this.blocks) {
+      this.revealLine = anchor + 1;
+    } else {
+      this.revealRow = anchor;
+    }
     this.focus(this.draft);
   }
 
-  setCommenting(commenting, cx) {
-    if (commenting === this.commenting) return;
+  setFileMode(mode, cx) {
+    if (mode === this.fileMode || !this.open) return;
+    this.confirmDeleteAll = null;
     if (!this.ready) {
-      this.commenting = commenting;
-      if (!commenting) this.cancel();
+      this.fileMode = mode;
+      if (mode !== "comment") this.cancel();
+      this.saveViews();
       cx.notify();
       return;
     }
     this.loadSeq += 1;
-    if (commenting) {
-      const liveText = this.editor?.value() ?? this.diskText ?? "";
-      if (this.dirty) {
-        this.rows = fileRows(liveText);
-        if (this.conflictDisk === null) this.flushSave(cx);
-      }
-      this.commenting = true;
-      this.carryEditorSelection(liveText);
-    } else {
-      this.commenting = false;
-      this.cancel();
-    }
-    cx.notify();
-  }
-
-  setMdMode(mode, cx) {
-    if (mode === this.mdMode || !this.open) return;
-    if (!this.ready) {
-      this.mdMode = mode;
-      this.cancel();
-      cx.notify();
-      return;
-    }
-    this.loadSeq += 1;
-    const prev = this.mdMode;
+    const prev = this.fileMode;
     const liveText = this.editor?.value() ?? this.diskText ?? "";
     if (prev === "edit" && this.dirty && this.conflictDisk === null) {
       this.flushSave(cx);
     }
-    this.mdMode = mode;
+    this.fileMode = mode;
     this.hoveredBlock = null;
-    if (mode === "edit") {
+    if (mode === "edit" || mode === "comments") {
       this.blocks = null;
       this.cancel();
-    } else if (mode === "comment") {
-      this.blocks = null;
-      this.rows = fileRows(liveText);
-      if (prev === "edit") this.carryEditorSelection(liveText);
     } else {
-      this.cancel();
       this.rows = fileRows(liveText);
-      const dir = fullFilePath(this.root, this.open.path).replace(/\/[^/]*$/, "");
-      this.blocks = markdownBlocks(
-        liveText,
-        this.on ? null : (src) => pictureFile(src, dir),
-      );
-      const blocks = this.blocks;
-      cx.spawn(async (cx) => {
-        await this.illustrate(blocks, cx);
-      });
+      if (isMarkdown(this.open.path)) {
+        const dir = fullFilePath(this.root, this.open.path).replace(/\/[^/]*$/, "");
+        this.blocks = markdownBlocks(
+          liveText,
+          this.on ? null : (src) => pictureFile(src, dir),
+        );
+        const blocks = this.blocks;
+        cx.spawn(async (cx) => {
+          await this.illustrate(blocks, cx);
+        });
+      } else {
+        this.blocks = null;
+      }
+      if (prev === "edit") {
+        this.carryEditorSelection(liveText);
+      } else {
+        this.cancel();
+      }
     }
+    this.saveViews();
+    cx.notify();
+  }
+
+  jumpToFileComment(c, cx) {
+    if (!this.open) return;
+    this.confirmDeleteAll = null;
+    if (stateOf(c) === "resolved") this.unfolded.add(c.id);
+    if (this.fileMode !== "comment") {
+      this.setFileMode("comment", cx);
+    }
+    this.jump = c.id;
     cx.notify();
   }
 
@@ -1588,7 +1587,7 @@ export class Panel {
         : null;
     const drawn =
       isMarkdown(open.path) &&
-      (open.view === "changes" ? !this.raw : this.mdMode === "rendered");
+      (open.view === "changes" ? !this.raw : this.fileMode === "comment");
     let rows = [];
     let notice = null;
     let blocks = null;
@@ -1651,7 +1650,7 @@ export class Panel {
         rows = fileRows(live);
         const drawnNow =
           isMarkdown(open.path) &&
-          (open.view === "changes" ? !this.raw : this.mdMode === "rendered");
+          (open.view === "changes" ? !this.raw : this.fileMode === "comment");
         if (drawnNow) {
           const dir = resolvedPath.replace(/\/[^/]*$/, "");
           blocks = markdownBlocks(
@@ -1892,19 +1891,41 @@ export class Panel {
     set.comments = set.comments.filter((x) => x !== c);
     this.persist();
     this.forget(set, [c.id]);
+    this.confirmDeleteAll = null;
     if (this.editing === c.id || this.replying === c.id) this.cancel();
     cx.notify();
   }
 
-  removeResolved(cx) {
+  removeResolved(cx, path = null) {
     const set = this.mine();
     if (!set) return;
-    const gone = set.comments
-      .filter((c) => stateOf(c) === "resolved")
-      .map((c) => c.id);
-    set.comments = set.comments.filter((c) => stateOf(c) !== "resolved");
+    const drop = (c) =>
+      stateOf(c) === "resolved" && (!path || c.path === path);
+    const gone = set.comments.filter(drop).map((c) => c.id);
+    if (!gone.length) return;
+    set.comments = set.comments.filter((c) => !drop(c));
     this.persist();
     this.forget(set, gone);
+    this.confirmDeleteAll = null;
+    if (gone.includes(this.editing) || gone.includes(this.replying)) {
+      this.cancel();
+    }
+    cx.notify();
+  }
+
+  removeAll(cx, path = null) {
+    const set = this.mine();
+    if (!set) return;
+    const drop = (c) => !path || c.path === path;
+    const gone = set.comments.filter(drop).map((c) => c.id);
+    if (!gone.length) return;
+    set.comments = set.comments.filter((c) => !drop(c));
+    this.persist();
+    this.forget(set, gone);
+    this.confirmDeleteAll = null;
+    if (gone.includes(this.editing) || gone.includes(this.replying)) {
+      this.cancel();
+    }
     cx.notify();
   }
 
@@ -2180,68 +2201,146 @@ export class Panel {
     return div().flex_none().text_size(10.5).text_color(color).child(label);
   }
 
-  commentRows(t, comments) {
-    const sorted = sortComments(comments);
-    const resolved = sorted.filter((c) => stateOf(c) === "resolved");
-    const ordered = [
-      ...sorted.filter((c) => stateOf(c) !== "resolved"),
-      ...resolved,
-    ];
-    const rows = ordered.map((c) => {
-      const last = c.thread?.length ? c.thread[c.thread.length - 1] : null;
-      const said = c.reply
-        ? `You: ${c.reply}`
-        : last
-          ? `${last.by === "agent" ? "Agent" : "You"}: ${last.text}`
-          : c.text;
-      return v_flex()
-        .id(`cr-${c.id}`)
-        .h(44)
-        .flex_none()
-        .px(8)
-        .justify_center()
-        .rounded(7)
-        .cursor_pointer()
-        .when(this.editing === c.id || this.replying === c.id, (e) =>
-          e.bg(t.selected),
-        )
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) =>
-          this.show(c.path, c.view ?? "files", cx, { comment: c.id }),
-        )
-        .child(
-          h_flex()
-            .gap(6)
-            .items_center()
-            .text_size(11)
-            .text_color(t.dim)
-            .child(div().flex_none().child(c.id))
-            .child(div().flex_1().min_w(0).truncate().child(where(c)))
-            .child(this.tag(c, t)),
-        )
-        .child(
-          div()
-            .w_full()
-            .truncate()
-            .when(stateOf(c) === "resolved", (e) => e.text_color(t.dim))
-            .child(said.split("\n")[0]),
-        );
-    });
-    if (resolved.length) {
-      rows.push(
-        div()
-          .id("delete-resolved")
-          .h(44)
-          .flex_none()
-          .px(8)
-          .flex()
+  commentListRow(c, t, { idPrefix, location, onClick }) {
+    const last = c.thread?.length ? c.thread[c.thread.length - 1] : null;
+    const said = c.reply
+      ? `You: ${c.reply}`
+      : last
+        ? `${last.by === "agent" ? "Agent" : "You"}: ${last.text}`
+        : c.text;
+    return v_flex()
+      .id(`${idPrefix}-${c.id}`)
+      .h(44)
+      .flex_none()
+      .px(8)
+      .justify_center()
+      .rounded(7)
+      .cursor_pointer()
+      .when(this.editing === c.id || this.replying === c.id, (e) =>
+        e.bg(t.selected),
+      )
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => onClick(cx))
+      .child(
+        h_flex()
+          .gap(6)
           .items_center()
-          .text_size(11.5)
-          .text_color(t.muted)
-          .cursor_pointer()
-          .hover((s) => s.text_color(t.foreground))
-          .on_click((_e, cx) => this.removeResolved(cx))
-          .child(`Delete ${resolved.length} resolved`),
+          .text_size(11)
+          .text_color(t.dim)
+          .child(div().flex_none().child(c.id))
+          .child(div().flex_1().min_w(0).truncate().child(location))
+          .child(this.tag(c, t)),
+      )
+      .child(
+        div()
+          .w_full()
+          .truncate()
+          .when(stateOf(c) === "resolved", (e) => e.text_color(t.dim))
+          .child(said.split("\n")[0]),
+      );
+  }
+
+  commentActionsRow(t, scope, totalCount, resolvedCount, path = null) {
+    const confirming = this.confirmDeleteAll === scope;
+    const prefix = path ? "file" : "tab";
+    return h_flex()
+      .id(`${prefix}-comment-actions`)
+      .h(40)
+      .flex_none()
+      .px(8)
+      .gap(12)
+      .items_center()
+      .text_size(11.5)
+      .when(resolvedCount > 0, (e) =>
+        e.child(
+          div()
+            .id(`${prefix}-delete-resolved`)
+            .flex_none()
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.text_color(t.foreground))
+            .on_click((_e, cx) => this.removeResolved(cx, path))
+            .child(`Delete ${resolvedCount} resolved`),
+        ),
+      )
+      .when(!confirming, (e) =>
+        e.child(
+          div()
+            .id(`${prefix}-delete-all`)
+            .flex_none()
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.text_color(t.ansi1))
+            .on_click((_e, cx) => {
+              this.confirmDeleteAll = scope;
+              cx.notify();
+            })
+            .child("Delete all"),
+        ),
+      )
+      .when(confirming, (e) =>
+        e
+          .child(
+            div()
+              .id(`${prefix}-delete-all-confirm`)
+              .flex_none()
+              .text_color(t.ansi1)
+              .cursor_pointer()
+              .on_click((_e, cx) => this.removeAll(cx, path))
+              .child(`Confirm delete all (${totalCount})`),
+          )
+          .child(
+            div()
+              .id(`${prefix}-delete-all-cancel`)
+              .flex_none()
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.confirmDeleteAll = null;
+                cx.notify();
+              })
+              .child("Cancel"),
+          ),
+      );
+  }
+
+  fileCommentRows(t, fileComments) {
+    const { ordered, resolved } = partitionComments(fileComments);
+    const rows = ordered.map((c) =>
+      this.commentListRow(c, t, {
+        idPrefix: "fcr",
+        location: `Line ${lines(c)}`,
+        onClick: (cx) => this.jumpToFileComment(c, cx),
+      }),
+    );
+    if (ordered.length) {
+      rows.push(
+        this.commentActionsRow(
+          t,
+          `file:${this.open.path}`,
+          ordered.length,
+          resolved.length,
+          this.open.path,
+        ),
+      );
+    }
+    return rows;
+  }
+
+  commentRows(t, comments) {
+    const { ordered, resolved } = partitionComments(comments);
+    const rows = ordered.map((c) =>
+      this.commentListRow(c, t, {
+        idPrefix: "cr",
+        location: where(c),
+        onClick: (cx) =>
+          this.show(c.path, c.view ?? "files", cx, { comment: c.id }),
+      }),
+    );
+    if (ordered.length) {
+      rows.push(
+        this.commentActionsRow(t, "tab", ordered.length, resolved.length),
       );
     }
     const link = (id, label, action) =>
@@ -2457,8 +2556,7 @@ export class Panel {
     this.history.push({
       path: this.open.path,
       view: this.open.view,
-      mdMode: this.mdMode,
-      commenting: this.commenting,
+      fileMode: this.fileMode,
       start: this.start,
     });
     this.show(target.path, "files", cx, {
@@ -3231,8 +3329,7 @@ export class Panel {
       this.history.push({
         path: this.open.path,
         view: this.open.view,
-        mdMode: this.mdMode,
-        commenting: this.commenting,
+        fileMode: this.fileMode,
         start: this.start,
       });
     }
@@ -3336,7 +3433,14 @@ export class Panel {
         }
       } else {
         const c = comments.find((c) => c.id === this.jump);
-        const at = c ? locate(c, this.rows) : -1;
+        const blockAt =
+          c && this.blocks && !c.removed ? blockFor(this.blocks, c.to) : -1;
+        const at =
+          blockAt >= 0
+            ? this.blocks[blockAt].from - 1
+            : c
+              ? locate(c, this.rows)
+              : -1;
         if (at >= 0) this.start = Math.floor(at / PAGE) * PAGE;
         this.reveal = c?.id ?? null;
       }
@@ -3424,25 +3528,25 @@ export class Panel {
         .child(label);
 
     const openMd = Boolean(this.open) && isMarkdown(this.open.path);
-    const openFilesMd = openMd && this.open.view === "files" && !this.notice;
+    const openFiles =
+      Boolean(this.open) && this.open.view === "files" && !this.notice;
     const openChangesMd = openMd && this.open.view === "changes";
-    const canToggleCode =
-      Boolean(this.open) &&
-      this.open.view === "files" &&
-      !openMd &&
-      !this.notice;
-    const inEditor =
-      (canToggleCode && !this.commenting) ||
-      (openFilesMd && this.mdMode === "edit");
+    const inEditor = openFiles && this.fileMode === "edit";
+    const inFileComments = openFiles && this.fileMode === "comments";
     const canFormatMd =
-      openFilesMd &&
-      this.mdMode === "edit" &&
+      openFiles &&
+      openMd &&
+      this.fileMode === "edit" &&
       !this.on &&
       this.canEdit &&
       Boolean(this.editor);
     const editLabel = this.on ? "Read" : "Edit";
-    const fileCount = this.open ? (counts.get(this.open.path) ?? 0) : 0;
-    const commentLabel = fileCount ? `Comment ${fileCount}` : "Comment";
+    const fileComments = this.open
+      ? comments.filter((c) => c.path === this.open.path)
+      : [];
+    const allCommentsLabel = fileComments.length
+      ? `All comments ${fileComments.length}`
+      : "All comments";
     const saveState =
       !inEditor || !this.canEdit
         ? ""
@@ -3667,7 +3771,7 @@ export class Panel {
             .child("Format"),
         ),
       )
-      .when(openFilesMd, (e) =>
+      .when(openFiles, (e) =>
         e.child(
           h_flex()
             .flex_none()
@@ -3677,39 +3781,21 @@ export class Panel {
             .border_1()
             .border_color(t.border)
             .child(
-              pill("md-rendered", "Preview", this.mdMode === "rendered", (cx) =>
-                this.setMdMode("rendered", cx),
+              pill("file-comment", "Comment", this.fileMode === "comment", (cx) =>
+                this.setFileMode("comment", cx),
               ),
             )
             .child(
-              pill("md-edit", editLabel, this.mdMode === "edit", (cx) =>
-                this.setMdMode("edit", cx),
+              pill("file-edit", editLabel, this.fileMode === "edit", (cx) =>
+                this.setFileMode("edit", cx),
               ),
             )
             .child(
-              pill("md-comment", commentLabel, this.mdMode === "comment", (cx) =>
-                this.setMdMode("comment", cx),
-              ),
-            ),
-        ),
-      )
-      .when(canToggleCode, (e) =>
-        e.child(
-          h_flex()
-            .flex_none()
-            .gap(2)
-            .p(2)
-            .rounded(7)
-            .border_1()
-            .border_color(t.border)
-            .child(
-              pill("code-edit", editLabel, !this.commenting, (cx) =>
-                this.setCommenting(false, cx),
-              ),
-            )
-            .child(
-              pill("code-comment", commentLabel, this.commenting, (cx) =>
-                this.setCommenting(true, cx),
+              pill(
+                "file-comments",
+                allCommentsLabel,
+                this.fileMode === "comments",
+                (cx) => this.setFileMode("comments", cx),
               ),
             ),
         ),
@@ -3762,6 +3848,7 @@ export class Panel {
         }
         if (key === "escape") {
           this.typingCommit = false;
+          this.confirmDeleteAll = null;
           this.focus(this.handle);
           cx.stop_propagation();
           cx.notify();
@@ -3859,7 +3946,37 @@ export class Panel {
             : Editor.new(this.editor).flex_1().min_h(0),
         ),
       )
-      .when(Boolean(this.open) && !inEditor, (e) => {
+      .when(Boolean(this.open) && inFileComments, (e) => {
+        const rows = this.fileCommentRows(t, fileComments);
+        return e.child(
+          div()
+            .flex_1()
+            .min_h(0)
+            .relative()
+            .child(
+              v_flex()
+                .id("file-comment-list")
+                .absolute()
+                .inset_0()
+                .overflow_y_scroll()
+                .p(6)
+                .children(rows)
+                .when(!rows.length, (e) =>
+                  e.child(
+                    div()
+                      .p(8)
+                      .text_size(12)
+                      .text_color(t.dim)
+                      .child(
+                        "No comments on this file. Switch to Comment to select lines or blocks and add one.",
+                      ),
+                  ),
+                ),
+            )
+            .child(Scrollbar.vertical("file-comment-list").absolute().inset_0()),
+        );
+      })
+      .when(Boolean(this.open) && !inEditor && !inFileComments, (e) => {
         const drawnBoxW = Math.max(
           180,
           (this.size?.width ?? 360) - MD_HORIZONTAL_CHROME,
