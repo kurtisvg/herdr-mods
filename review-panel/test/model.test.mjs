@@ -674,8 +674,10 @@ test("markdownBlocks splits a file into the blocks a reader sees, with their lin
       "md 1-1",
       "md 3-4",
       "md 6-6",
-      "md 7-8",
-      "md 9-11",
+      "md 7-7",
+      "md 8-8",
+      "md 9-9",
+      "md 11-11",
       "md 13-13",
       "md 14-14",
       "table-row 16-17",
@@ -692,23 +694,33 @@ test("markdownBlocks splits a file into the blocks a reader sees, with their lin
   );
   assert.equal(blocks[1].text, "A paragraph that\nruns over two lines.");
   assert.equal(blocks[1].para, true);
-  assert.equal(blocks[4].text, "- second item\n\n  still the second item");
-  assert.deepEqual(blocks[7].cells, ["a", "b"]);
-  assert.equal(blocks[7].header, true);
-  assert.deepEqual(blocks[8].cells, ["1", "2"]);
-  assert.equal(blocks[8].header, false);
+  assert.equal(blocks[3].text, "- first item");
+  assert.equal(blocks[3].listItem, true);
+  assert.equal(blocks[3].listDepth, undefined);
+  assert.equal(blocks[4].text, "- nested under it");
+  assert.equal(blocks[4].listItem, true);
+  assert.equal(blocks[4].listDepth, 1);
+  assert.equal(blocks[5].text, "- second item");
+  assert.equal(blocks[5].listItem, true);
+  assert.equal(blocks[6].text, "still the second item");
+  assert.equal(blocks[6].para, true);
+  assert.equal(blocks[6].listDepth, 1);
+  assert.deepEqual(blocks[9].cells, ["a", "b"]);
+  assert.equal(blocks[9].header, true);
+  assert.deepEqual(blocks[10].cells, ["1", "2"]);
+  assert.equal(blocks[10].header, false);
   assert.deepEqual(
-    blocks.slice(9, 12).map((b) => [b.lang, b.codeGroup, b.text]),
+    blocks.slice(11, 14).map((b) => [b.lang, b.codeGroup, b.text]),
     [
       ["js", 1, "const x = 1;"],
       ["js", 1, ""],
       ["js", 1, "# not a heading"],
     ],
   );
-  assert.equal(blocks[12].para, true);
-  assert.equal(blocks[13].code, "graph TD\n  A --> B");
-  assert.equal(blocks[14].text, "Setext\n------");
-  assert.equal(blocks[14].para, undefined);
+  assert.equal(blocks[14].para, true);
+  assert.equal(blocks[15].code, "graph TD\n  A --> B");
+  assert.equal(blocks[16].text, "Setext\n------");
+  assert.equal(blocks[16].para, undefined);
   for (let i = 1; i < blocks.length; i++) {
     assert.ok(blocks[i].from > blocks[i - 1].to);
   }
@@ -759,17 +771,24 @@ test("wrapParagraphBlock reflows paragraphs to pixel width, maps source lines, a
     ],
   );
 
-  // Simple list items wrap with hanging marker/indent; nested items stay whole.
+  // Top-level and nested list items each wrap with depth-appropriate markers.
   const listBlocks = markdownBlocks(
     "- A very long bullet sentence with **bold words that wrap** across visual lines.\n" +
       "1. A numbered item that also wraps across multiple visual lines here.\n" +
       "- [x] A completed task item that wraps across multiple visual lines.\n" +
-      "- Parent item\n  - Nested child item\n",
+      "- Parent item\n" +
+      "  - Nested child item that also wraps onto a second visual line here.\n" +
+      "    - Grandchild item\n",
   );
   assert.equal(listBlocks[0].listItem, true);
   assert.equal(listBlocks[1].listItem, true);
   assert.equal(listBlocks[2].listItem, true);
-  assert.equal(listBlocks[3].listItem, undefined);
+  assert.equal(listBlocks[3].listItem, true);
+  assert.equal(listBlocks[3].listDepth, undefined);
+  assert.equal(listBlocks[4].listItem, true);
+  assert.equal(listBlocks[4].listDepth, 1);
+  assert.equal(listBlocks[5].listItem, true);
+  assert.equal(listBlocks[5].listDepth, 2);
 
   const wrappedBullet = wrapParagraphBlock(listBlocks[0], 220, 10);
   assert.ok(wrappedBullet.length >= 2);
@@ -786,6 +805,131 @@ test("wrapParagraphBlock reflows paragraphs to pixel width, maps source lines, a
   const wrappedTask = wrapParagraphBlock(listBlocks[2], 220, 12);
   assert.ok(wrappedTask.length >= 2);
   assert.equal(wrappedTask[0].listMarker, "☑");
+
+  const wrappedChild = wrapParagraphBlock(listBlocks[4], 200, 13);
+  assert.ok(wrappedChild.length >= 2);
+  assert.equal(wrappedChild[0].listMarker, "◦");
+  assert.equal(wrappedChild[1].listMarker, "");
+  assert.ok(wrappedChild.every((b) => b.listDepth === 1));
+
+  const wrappedGrandchild = wrapParagraphBlock(listBlocks[5], 220, 14);
+  assert.equal(wrappedGrandchild.length, 1);
+  assert.equal(wrappedGrandchild[0].listMarker, "▪");
+  assert.equal(wrappedGrandchild[0].listDepth, 2);
+});
+
+test("markdownBlocks splits nested lists and indented item bodies with exact lines and depths", () => {
+  const md = [
+    "- Parent item", // 1
+    "  continues here", // 2
+    "  - Child one", // 3
+    "    continues child one", // 4
+    "    - Grandchild", // 5
+    "  - [ ] Child task", // 6
+    "- Four-space parent", // 7
+    "    - Four-space child", // 8
+    "        - Four-space grandchild", // 9
+    "    - Four-space sibling", // 10
+    "- Tab parent", // 11
+    "\t- Tab child", // 12
+    "\t\t- Tab grandchild", // 13
+    "1. Step one", // 14
+    "", // 15
+    "   ```sh", // 16
+    "   echo hi", // 17
+    "", // 18
+    "   echo bye", // 19
+    "   ```", // 20
+    "", // 21
+    "   Trailing paragraph.", // 22
+    "   1. Nested step", // 23
+    "2. Step two", // 24
+    "   | A | B |", // 25
+    "   |---|---|", // 26
+    "   | 1 | 2 |", // 27
+    "   > Quoted inside step", // 28
+  ].join("\n");
+  const blocks = markdownBlocks(md);
+  assert.deepEqual(
+    blocks.map((b) => [
+      b.kind,
+      b.from,
+      b.to,
+      b.listDepth ?? 0,
+      Boolean(b.listItem),
+      Boolean(b.para),
+      b.quote ?? 0,
+      b.text,
+    ]),
+    [
+      ["md", 1, 2, 0, true, false, 0, "- Parent item\n  continues here"],
+      ["md", 3, 4, 1, true, false, 0, "- Child one\n  continues child one"],
+      ["md", 5, 5, 2, true, false, 0, "- Grandchild"],
+      ["md", 6, 6, 1, true, false, 0, "- [ ] Child task"],
+      ["md", 7, 7, 0, true, false, 0, "- Four-space parent"],
+      ["md", 8, 8, 1, true, false, 0, "- Four-space child"],
+      ["md", 9, 9, 2, true, false, 0, "- Four-space grandchild"],
+      ["md", 10, 10, 1, true, false, 0, "- Four-space sibling"],
+      ["md", 11, 11, 0, true, false, 0, "- Tab parent"],
+      ["md", 12, 12, 1, true, false, 0, "- Tab child"],
+      ["md", 13, 13, 2, true, false, 0, "- Tab grandchild"],
+      ["md", 14, 14, 0, true, false, 0, "1. Step one"],
+      ["code", 17, 17, 1, false, false, 0, "echo hi"],
+      ["code", 18, 18, 1, false, false, 0, ""],
+      ["code", 19, 19, 1, false, false, 0, "echo bye"],
+      ["md", 22, 22, 1, false, true, 0, "Trailing paragraph."],
+      ["md", 23, 23, 1, true, false, 0, "1. Nested step"],
+      ["md", 24, 24, 0, true, false, 0, "2. Step two"],
+      ["table-row", 25, 26, 1, false, false, 0, "| A | B |\n|---|---|"],
+      ["table-row", 27, 27, 1, false, false, 0, "| 1 | 2 |"],
+      ["md", 28, 28, 1, false, true, 1, "Quoted inside step"],
+    ],
+  );
+  assert.equal(blocks[12].lang, "sh");
+});
+
+test("markdownBlocks handles indented sibling lists, unclosed list fences, setext headings, and indented code", () => {
+  const md = [
+    "  - Indented top one", // 1
+    "  - Indented top two", // 2
+    "", // 3
+    "- With fence", // 4
+    "  ```js", // 5
+    "  x();", // 6
+    "after fence", // 7
+    "", // 8
+    "- With indented code", // 9
+    "", // 10
+    "      indentedCode()", // 11
+    "", // 12
+    "1. Heading", // 13
+    "   ---", // 14
+    "", // 15
+    "   Body under heading", // 16
+  ].join("\n");
+  const blocks = markdownBlocks(md);
+  assert.deepEqual(
+    blocks.map((b) => [
+      b.kind,
+      b.from,
+      b.to,
+      b.listDepth ?? 0,
+      Boolean(b.listItem),
+      Boolean(b.para),
+      b.text,
+    ]),
+    [
+      ["md", 1, 1, 0, true, false, "- Indented top one"],
+      ["md", 2, 2, 0, true, false, "- Indented top two"],
+      ["md", 4, 4, 0, true, false, "- With fence"],
+      ["code", 6, 6, 1, false, false, "x();"],
+      ["md", 7, 7, 0, false, true, "after fence"],
+      ["md", 9, 9, 0, true, false, "- With indented code"],
+      ["md", 11, 11, 1, false, false, "    indentedCode()"],
+      ["md", 13, 14, 0, false, false, "1. Heading\n   ---"],
+      ["md", 16, 16, 1, false, true, "Body under heading"],
+    ],
+  );
 });
 
 test("markdownBlocks splits fenced code blocks per line, including empty and unclosed fences", () => {
@@ -887,7 +1031,8 @@ test("markdownBlocks splits multi-paragraph and multi-part quotes with exact lin
       "md 2-3 q1g1",
       "md 5-5 q1g1",
       "md 7-7 q1g1",
-      "md 8-10 q1g1",
+      "md 8-8 q1g1",
+      "md 10-10 q1g1",
       "code 13-13 q1g1",
       "code 14-14 q1g1",
       "code 15-15 q1g1",
@@ -900,18 +1045,22 @@ test("markdownBlocks splits multi-paragraph and multi-part quotes with exact lin
   assert.equal(blocks[0].text, "## Quoted Heading");
   assert.equal(blocks[1].text, "First paragraph\ncontinues here.");
   assert.equal(blocks[1].para, true);
-  assert.equal(blocks[4].text, "- second item\n\n  still second");
+  assert.equal(blocks[4].text, "- second item");
+  assert.equal(blocks[4].listItem, true);
+  assert.equal(blocks[5].text, "still second");
+  assert.equal(blocks[5].para, true);
+  assert.equal(blocks[5].listDepth, 1);
   assert.deepEqual(
-    blocks.slice(5, 8).map((b) => [b.lang, b.codeGroup, b.text]),
+    blocks.slice(6, 9).map((b) => [b.lang, b.codeGroup, b.text]),
     [
       ["js", 1, "const a = 1;"],
       ["js", 1, ""],
       ["js", 1, "const b = 2;"],
     ],
   );
-  assert.deepEqual(blocks[8].cells, ["x", "y"]);
-  assert.deepEqual(blocks[9].cells, ["1", "2"]);
-  assert.equal(blocks[11].code, "graph TD\n  A --> B");
+  assert.deepEqual(blocks[9].cells, ["x", "y"]);
+  assert.deepEqual(blocks[10].cells, ["1", "2"]);
+  assert.equal(blocks[12].code, "graph TD\n  A --> B");
   assert.equal(blockFor(blocks, 4), 1);
 });
 
@@ -1011,8 +1160,8 @@ test("blockFor finds the block of a line, or the one before a blank line", () =>
   const blocks = markdownBlocks(MD);
   assert.equal(blockFor(blocks, 4), 1);
   assert.equal(blockFor(blocks, 5), 1);
-  assert.equal(blockFor(blocks, 30), 13);
-  assert.equal(blockFor(blocks, 99), 16);
+  assert.equal(blockFor(blocks, 30), 15);
+  assert.equal(blockFor(blocks, 99), 18);
   assert.equal(blockFor(markdownBlocks("\n\ntext"), 1), -1);
 });
 

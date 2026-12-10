@@ -838,8 +838,57 @@ const HEADING_RE = /^ {0,3}#{1,6}(\s|$)/;
 const RULE_RE = /^ {0,3}([-*_])( *\1){2,}\s*$/;
 const SETEXT_RE = /^ {0,3}(=+|-+)\s*$/;
 const TABLE_RE = /^ {0,3}\|/;
-const LIST_ITEM_RE = /^ {0,3}([-*+]|\d{1,9}[.)])\s/;
-const INDENTED_RE = /^(\t| {2,})\S/;
+const INDENTED_CODE_RE = /^(?:\t| {4})/;
+
+function leadingColumns(line) {
+  let col = 0;
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) {
+    col = line[i] === "\t" ? col + 4 - (col % 4) : col + 1;
+    i += 1;
+  }
+  return col;
+}
+
+// Strips `cols` columns of leading whitespace (expanding tabs to 4-column
+// stops) while leaving the rest of the line untouched.
+function stripIndent(line, cols) {
+  let col = 0;
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) {
+    col = line[i] === "\t" ? col + 4 - (col % 4) : col + 1;
+    i += 1;
+  }
+  if (i === line.length) return "";
+  const rem = Math.max(0, col - cols);
+  return " ".repeat(rem) + line.slice(i);
+}
+
+// Parses a CommonMark list marker within 0..3 leading columns, returning its
+// marker column, child content column, and content start index, or null.
+function parseListMarker(line) {
+  let col = 0;
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) {
+    col = line[i] === "\t" ? col + 4 - (col % 4) : col + 1;
+    i += 1;
+  }
+  if (col > 3) return null;
+  const match = /^([-*+]|\d{1,9}[.)])([ \t]+)/.exec(line.slice(i));
+  if (!match) return null;
+  let k = i + match[1].length;
+  let nextCol = col + match[1].length;
+  while (k < line.length && (line[k] === " " || line[k] === "\t")) {
+    nextCol = line[k] === "\t" ? nextCol + 4 - (nextCol % 4) : nextCol + 1;
+    k += 1;
+  }
+  const empty = k >= line.length;
+  const contentIndent =
+    empty || nextCol - (col + match[1].length) >= 5
+      ? col + match[1].length + 1
+      : nextCol;
+  return { markerIndent: col, contentIndent, contentStart: k };
+}
 
 function closesFence(line, fence) {
   const end = FENCE_CLOSE_RE.exec(line);
@@ -889,9 +938,43 @@ function updateQuoteState(cur, inner) {
   cur.lazyOk = true;
 }
 
+// Updates a list item's inner fence state and whether a non-indented plain line
+// may lazily continue it. Called for each indented line inside the item.
+function updateItemState(cur, stripped) {
+  if (cur.innerFence) {
+    if (closesFence(stripped, cur.innerFence)) cur.innerFence = null;
+    cur.lazyOk = false;
+    return;
+  }
+  const fence = FENCE_OPEN_RE.exec(stripped);
+  if (fence) {
+    const mark = fence[1] ?? fence[3];
+    cur.innerFence = { char: mark[0], length: mark.length };
+    cur.lazyOk = false;
+    return;
+  }
+  if (
+    !stripped.trim() ||
+    HEADING_RE.test(stripped) ||
+    RULE_RE.test(stripped) ||
+    TABLE_RE.test(stripped) ||
+    QUOTE_RE.test(stripped) ||
+    (cur.lazyOk && SETEXT_RE.test(stripped))
+  ) {
+    cur.lazyOk = false;
+    return;
+  }
+  const nested = parseListMarker(stripped);
+  if (nested) {
+    cur.lazyOk = Boolean(stripped.slice(nested.contentStart).trim());
+    return;
+  }
+  cur.lazyOk = true;
+}
+
 // Splits a non-mermaid fenced code block into one commentable `code` block per
 // body line, keeping exact 1-based line numbers and a shared `codeGroup`.
-function codeBlocks(cur, codeGroup, quoteMeta) {
+function codeBlocks(cur, codeGroup, meta) {
   const bodyEnd = cur.closed ? cur.lines.length - 1 : cur.lines.length;
   if (bodyEnd <= 1) {
     return [
@@ -902,7 +985,7 @@ function codeBlocks(cur, codeGroup, quoteMeta) {
         text: "",
         lang: cur.lang,
         codeGroup,
-        ...quoteMeta,
+        ...meta,
       },
     ];
   }
@@ -915,7 +998,7 @@ function codeBlocks(cur, codeGroup, quoteMeta) {
       text: cur.lines[k],
       lang: cur.lang,
       codeGroup,
-      ...quoteMeta,
+      ...meta,
     });
   }
   return blocks;
@@ -924,7 +1007,7 @@ function codeBlocks(cur, codeGroup, quoteMeta) {
 // Splits a valid GFM table into one commentable `table-row` block per row
 // (header + delimiter share the first block) with shared column alignments and
 // proportional weights. Returns null if `cur.lines` is not a valid GFM table.
-function tableBlocks(cur, tableGroup, quoteMeta) {
+function tableBlocks(cur, tableGroup, meta) {
   if (cur.lines.length < 2) return null;
   const headerCells = splitTableRow(cur.lines[0]);
   const sepCells = splitTableRow(cur.lines[1]);
@@ -965,7 +1048,7 @@ function tableBlocks(cur, tableGroup, quoteMeta) {
       weights,
       tableGroup,
       text: cur.lines.slice(0, 2).join("\n"),
-      ...quoteMeta,
+      ...meta,
     },
   ];
   for (let k = 0; k < paddedBody.length; k++) {
@@ -979,7 +1062,7 @@ function tableBlocks(cur, tableGroup, quoteMeta) {
       weights,
       tableGroup,
       text: cur.lines[2 + k],
-      ...quoteMeta,
+      ...meta,
     });
   }
   return blocks;
@@ -1160,26 +1243,9 @@ function splitParagraphLines(lines) {
 }
 
 const LIST_MARKER_RE = /^ {0,3}([-*+]|\d{1,9}[.)])\s+(?:\[([ xX])\]\s+)?/;
+const UNORDERED_MARKERS = ["•", "◦", "▪"];
 
-function isSimpleListItem(lines) {
-  for (let k = 1; k < lines.length; k++) {
-    const trimmed = lines[k].trim();
-    if (
-      !trimmed ||
-      LIST_ITEM_RE.test(trimmed) ||
-      FENCE_OPEN_RE.test(trimmed) ||
-      QUOTE_RE.test(trimmed) ||
-      HEADING_RE.test(trimmed) ||
-      RULE_RE.test(trimmed) ||
-      TABLE_RE.test(trimmed)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Re-wraps a paragraph or simple list-item block to `maxWidthPx` (logical px
+// Re-wraps a paragraph or list-item block to `maxWidthPx` (logical px
 // at `fontSize`) into per-visual-line commentable blocks, preserving each
 // visual line's source line range (`from`/`to`) and balancing inline
 // formatting across splits.
@@ -1194,6 +1260,8 @@ export function wrapParagraphBlock(block, maxWidthPx, paraGroup, fontSize = 13) 
   if (block.listItem) {
     const match = LIST_MARKER_RE.exec(srcLines[0]);
     if (!match) return [block];
+    const bullet =
+      UNORDERED_MARKERS[Math.min(block.listDepth ?? 0, UNORDERED_MARKERS.length - 1)];
     listMarker =
       match[2] === "x" || match[2] === "X"
         ? "☑"
@@ -1201,7 +1269,7 @@ export function wrapParagraphBlock(block, maxWidthPx, paraGroup, fontSize = 13) 
           ? "☐"
           : /^\d/.test(match[1])
             ? match[1]
-            : "•";
+            : bullet;
     listIndent = Math.max(18, Math.ceil(measureInlineWidth(listMarker, fontSize) + 8));
     srcLines[0] = srcLines[0].slice(match[0].length);
     for (let idx = 1; idx < srcLines.length; idx++) {
@@ -1281,6 +1349,9 @@ export function wrapParagraphBlock(block, maxWidthPx, paraGroup, fontSize = 13) 
       item.quote = block.quote;
       item.quoteGroup = block.quoteGroup;
     }
+    if (block.listDepth) {
+      item.listDepth = block.listDepth;
+    }
     if (block.pictures && k === wrapped.length - 1) {
       item.pictures = block.pictures;
     }
@@ -1298,8 +1369,10 @@ export function wrapParagraphBlock(block, maxWidthPx, paraGroup, fontSize = 13) 
 //                   `weights`, `tableGroup`)
 // Blocks inside blockquotes are split recursively and carry `quote` (nesting
 // depth) and `quoteGroup` (shared by parts of one quote) with outer `>` markers
-// stripped from `text`. When `where` is given (see liftPictures), blocks that
-// reference local pictures also carry `pictures` and `shown` (or `shownCells`).
+// stripped from `text`. Blocks nested inside list items are also split
+// recursively and carry `listDepth` (1-based nesting level). When `where` is
+// given (see liftPictures), blocks that reference local pictures also carry
+// `pictures` and `shown` (or `shownCells`).
 export function markdownBlocks(text, where) {
   const src = text
     .replace(/\n$/, "")
@@ -1323,9 +1396,12 @@ export function markdownBlocks(text, where) {
     startLine = fm.endLine;
   }
 
-  const parse = (lines, baseLine, quoteDepth, quoteGroup) => {
+  const parse = (lines, baseLine, quoteDepth, quoteGroup, listDepth = 0) => {
     let cur = null;
-    const quoteMeta = quoteDepth > 0 ? { quote: quoteDepth, quoteGroup } : {};
+    const meta = {
+      ...(quoteDepth > 0 ? { quote: quoteDepth, quoteGroup } : {}),
+      ...(listDepth > 0 ? { listDepth } : {}),
+    };
 
     const close = () => {
       if (!cur) return;
@@ -1334,11 +1410,80 @@ export function markdownBlocks(text, where) {
         const inner = cur.lines.map(stripQuoteMarker);
         const startLine = cur.from;
         cur = null;
-        parse(inner, startLine, quoteDepth + 1, group);
+        parse(inner, startLine, quoteDepth + 1, group, listDepth);
+        return;
+      }
+      if (cur.type === "item") {
+        while (cur.lines.length && !cur.lines[cur.lines.length - 1].trim()) {
+          cur.lines.pop();
+        }
+        if (!cur.lines.length) {
+          cur = null;
+          return;
+        }
+        const item = cur;
+        cur = null;
+        let splitAt = item.lines.length;
+        let leadSetext = false;
+        const hasLeadText = Boolean(item.lines[0].slice(item.contentStart).trim());
+        for (let k = 1; k < item.lines.length; k++) {
+          const raw = item.lines[k];
+          if (!raw.trim()) {
+            splitAt = k;
+            break;
+          }
+          if (leadingColumns(raw) < item.contentIndent) continue;
+          const stripped = stripIndent(raw, item.contentIndent);
+          if (hasLeadText && SETEXT_RE.test(stripped)) {
+            leadSetext = true;
+            splitAt = k + 1;
+            break;
+          }
+          if (
+            parseListMarker(stripped) ||
+            FENCE_OPEN_RE.test(stripped) ||
+            QUOTE_RE.test(stripped) ||
+            HEADING_RE.test(stripped) ||
+            RULE_RE.test(stripped) ||
+            TABLE_RE.test(stripped)
+          ) {
+            splitAt = k;
+            break;
+          }
+        }
+        const leadLines = item.lines.slice(0, splitAt);
+        const leadText =
+          item.markerIndent > 0
+            ? leadLines.map((l) => stripIndent(l, item.markerIndent)).join("\n")
+            : leadLines.join("\n");
+        out.push({
+          kind: "md",
+          from: item.from,
+          to: item.from + leadLines.length - 1,
+          text: leadText,
+          ...(!leadSetext ? { listItem: true } : {}),
+          ...meta,
+        });
+        let bodyStart = splitAt;
+        while (bodyStart < item.lines.length && !item.lines[bodyStart].trim()) {
+          bodyStart += 1;
+        }
+        if (bodyStart < item.lines.length) {
+          const bodyLines = item.lines
+            .slice(bodyStart)
+            .map((l) => stripIndent(l, item.contentIndent));
+          parse(
+            bodyLines,
+            item.from + bodyStart,
+            quoteDepth,
+            quoteGroup,
+            listDepth + 1,
+          );
+        }
         return;
       }
       if (cur.type === "fence" && !cur.mermaid) {
-        out.push(...codeBlocks(cur, ++codeGroups, quoteMeta));
+        out.push(...codeBlocks(cur, ++codeGroups, meta));
         cur = null;
         return;
       }
@@ -1350,7 +1495,7 @@ export function markdownBlocks(text, where) {
         return;
       }
       if (cur.type === "table") {
-        const rows = tableBlocks(cur, tableGroups + 1, quoteMeta);
+        const rows = tableBlocks(cur, tableGroups + 1, meta);
         if (rows) {
           tableGroups += 1;
           out.push(...rows);
@@ -1358,16 +1503,17 @@ export function markdownBlocks(text, where) {
           return;
         }
       }
+      const isPara =
+        cur.type === "para" &&
+        !cur.setext &&
+        !INDENTED_CODE_RE.test(cur.lines[0]);
       const block = {
         kind: cur.mermaid ? "mermaid" : "md",
         from: cur.from,
         to: cur.from + cur.lines.length - 1,
         text: cur.lines.join("\n"),
-        ...(cur.type === "para" && !cur.setext ? { para: true } : {}),
-        ...(cur.type === "item" && isSimpleListItem(cur.lines)
-          ? { listItem: true }
-          : {}),
-        ...quoteMeta,
+        ...(isPara ? { para: true } : {}),
+        ...meta,
       };
       if (cur.mermaid) {
         block.code = cur.lines.slice(1, cur.closed ? -1 : undefined).join("\n");
@@ -1390,6 +1536,27 @@ export function markdownBlocks(text, where) {
         }
         continue;
       }
+      if (!line.trim()) {
+        // Blank lines end a block unless a list item continues indented below.
+        let next = i + 1;
+        while (next < lines.length && !lines[next].trim()) next++;
+        if (
+          cur?.type === "item" &&
+          next < lines.length &&
+          leadingColumns(lines[next]) >= cur.contentIndent
+        ) {
+          cur.lines.push(line);
+          cur.lazyOk = false;
+        } else {
+          close();
+        }
+        continue;
+      }
+      if (cur?.type === "item" && leadingColumns(line) >= cur.contentIndent) {
+        cur.lines.push(line);
+        updateItemState(cur, stripIndent(line, cur.contentIndent));
+        continue;
+      }
       const fence = FENCE_OPEN_RE.exec(line);
       if (fence) {
         const mark = fence[1] ?? fence[3];
@@ -1400,17 +1567,6 @@ export function markdownBlocks(text, where) {
           lang,
           mermaid: lang === "mermaid",
         });
-        continue;
-      }
-      if (!line.trim()) {
-        // Blank lines end a block unless a list item continues indented below.
-        let next = i + 1;
-        while (next < lines.length && !lines[next].trim()) next++;
-        if (cur?.type === "item" && next < lines.length && INDENTED_RE.test(lines[next])) {
-          cur.lines.push(line);
-        } else {
-          close();
-        }
         continue;
       }
       if (HEADING_RE.test(line)) {
@@ -1429,12 +1585,13 @@ export function markdownBlocks(text, where) {
         close();
         continue;
       }
-      if (cur?.type === "item" && INDENTED_RE.test(line)) {
-        cur.lines.push(line);
-        continue;
-      }
-      if (LIST_ITEM_RE.test(line)) {
-        start("item", i);
+      const list = parseListMarker(line);
+      if (list) {
+        start("item", i, {
+          ...list,
+          innerFence: null,
+          lazyOk: Boolean(line.slice(list.contentStart).trim()),
+        });
         continue;
       }
       if (QUOTE_RE.test(line)) {
@@ -1455,11 +1612,13 @@ export function markdownBlocks(text, where) {
         quoteDepth === 0 &&
         cur.lazyOk &&
         !SETEXT_RE.test(line);
+      const continuesItem =
+        type === "para" &&
+        cur?.type === "item" &&
+        cur.lazyOk &&
+        !SETEXT_RE.test(line);
       const continues =
-        cur &&
-        (cur.type === type ||
-          (type === "para" && cur.type === "item") ||
-          continuesQuote);
+        cur && (cur.type === type || continuesItem || continuesQuote);
       if (continues) {
         cur.lines.push(line);
       } else {
@@ -1469,7 +1628,7 @@ export function markdownBlocks(text, where) {
     close();
   };
 
-  parse(src.slice(startLine), startLine + 1, 0, null);
+  parse(src.slice(startLine), startLine + 1, 0, null, 0);
 
   if (where) {
     for (const block of out) {

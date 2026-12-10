@@ -2483,6 +2483,7 @@ export class Panel {
   drawn(t, comments, mono, boxWidth) {
     const QUOTE_BORDER = 3;
     const QUOTE_PAD = 12;
+    const LIST_LEVEL_PAD = 18;
     const rawBlocks = this.blocks;
     const out = [];
     const under = new Map();
@@ -2494,6 +2495,13 @@ export class Panel {
       120,
       (this.size?.width ?? 360) - MD_HORIZONTAL_CHROME,
     );
+    const listPadFor = (b) => {
+      const depth = b.listDepth ?? 0;
+      if (!depth) return 0;
+      const quotePad = (b.quote ?? 0) * (QUOTE_BORDER + QUOTE_PAD);
+      const maxPad = Math.max(0, room - quotePad - 120);
+      return Math.min(depth * LIST_LEVEL_PAD, maxPad);
+    };
     const end = this.start + PAGE;
     if (
       this.viewBlocksSource !== rawBlocks ||
@@ -2505,9 +2513,10 @@ export class Panel {
       for (const b of rawBlocks) {
         const onPage = b.from - 1 >= this.start && b.from - 1 < end;
         if (onPage && (b.para || b.listItem)) {
+          const listPad = listPadFor(b);
           const blockRoom = Math.max(
             120,
-            room - (b.quote ?? 0) * (QUOTE_BORDER + QUOTE_PAD),
+            room - (b.quote ?? 0) * (QUOTE_BORDER + QUOTE_PAD) - listPad,
           );
           expanded.push(...wrapParagraphBlock(b, blockRoom, ++paraGroups));
         } else {
@@ -2600,7 +2609,11 @@ export class Panel {
       if (b.from - 1 < this.start || b.from - 1 >= end) return;
       const picked = hi >= b.from && lo <= b.to;
       const quoteDepth = b.quote ?? 0;
-      const blockRoom = Math.max(120, room - quoteDepth * (QUOTE_BORDER + QUOTE_PAD));
+      const listPad = listPadFor(b);
+      const blockRoom = Math.max(
+        120,
+        room - quoteDepth * (QUOTE_BORDER + QUOTE_PAD) - listPad,
+      );
       const prev = blocks[i - 1];
       const next = blocks[i + 1];
       const prevVisible =
@@ -2761,9 +2774,11 @@ export class Panel {
           .when(!joinedPrev, (e) => e.border_t(1).rounded_t(6).pt(6))
           .when(!joinedNext, (e) => e.border_b(1).rounded_b(6).pb(6))
           .child(lineEl);
+        const paddedCard =
+          listPad > 0 ? v_flex().w_full().flex_1().pl(listPad).child(card) : card;
         if (quoteDepth > 0) {
           const { quoted, joinedPrev: qPrev, joinedNext: qNext } = wrapQuote(
-            card,
+            paddedCard,
             joinedPrev ? 0 : 3,
             joinedNext ? 0 : 3,
           );
@@ -2775,7 +2790,7 @@ export class Panel {
             stretch: true,
           });
         } else {
-          pushBlockRow(card, {
+          pushBlockRow(paddedCard, {
             mt: joinedPrev ? 0 : 4,
             mb: joinedNext ? 0 : 4,
             gutterH: 18,
@@ -2830,15 +2845,20 @@ export class Panel {
         const content = b.pictures
           ? v_flex().w_full().gap(4).child(tableRow).child(renderPictures())
           : tableRow;
+        const paddedContent =
+          listPad > 0 ? v_flex().w_full().pl(listPad).child(content) : content;
         if (quoteDepth > 0) {
           const { quoted, joinedPrev: qPrev, joinedNext: qNext } = wrapQuote(
-            content,
+            paddedContent,
             joinedPrev ? 0 : 3,
             joinedNext ? 0 : 3,
           );
           pushBlockRow(quoted, { mt: qPrev ? 0 : 3, mb: qNext ? 0 : 3 });
         } else {
-          pushBlockRow(content, { mt: joinedPrev ? 0 : 4, mb: joinedNext ? 0 : 4 });
+          pushBlockRow(paddedContent, {
+            mt: joinedPrev ? 0 : 4,
+            mb: joinedNext ? 0 : 4,
+          });
         }
         return;
       }
@@ -2895,6 +2915,7 @@ export class Panel {
         ? h_flex()
             .w_full()
             .items_start()
+            .when(listPad > 0, (e) => e.pl(listPad))
             .child(
               div()
                 .w(b.listIndent)
@@ -2903,7 +2924,9 @@ export class Panel {
                 .child(b.listMarker || " "),
             )
             .child(bodyInner.flex_1().min_w(0))
-        : bodyInner;
+        : listPad > 0
+          ? bodyInner.pl(listPad)
+          : bodyInner;
       const joinedParaPrev =
         Boolean(b.paraGroup) && prevVisible && prev.paraGroup === b.paraGroup;
       const joinedParaNext =
