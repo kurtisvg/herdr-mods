@@ -57,6 +57,7 @@ const REPORT_TITLE = new Map([
   ["pi", { harness: "pi", read: (report) =>
     ["working", "done"].includes(report.state) ? report.msg : null }],
   ["fast-agent", { harness: "fast-agent", read: (report) => report.title }],
+  ["opencode", { harness: "opencode", read: (report) => report.title }],
 ]);
 
 // Returns the harness and the title that a terminal's status report carries now.

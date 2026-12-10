@@ -521,6 +521,252 @@ def resolve_fast_agent(proc, _db_cache):
     return sessions[0] if len(sessions) == 1 else None
 
 
+OPENCODE_SUBCOMMANDS = {
+    "completion", "acp", "mcp", "attach", "run", "debug", "providers",
+    "auth", "agent", "upgrade", "uninstall", "serve", "web", "models",
+    "stats", "export", "import", "github", "pr", "session", "plugin",
+    "plug", "db",
+}
+OPENCODE_VALUE_FLAGS = {
+    "-s", "--session", "-m", "--model", "--prompt", "--agent", "--port",
+    "--hostname", "--mdns-domain", "--cors", "--log-level", "--replay-limit",
+}
+
+
+def opencode_terminal_title(title):
+    """Format a session title the way OpenCode's TUI sets the terminal title."""
+    units = title.encode("utf-16-le")
+    if len(units) <= 80:
+        return title
+    return units[:74].decode("utf-16-le", "replace") + "\u2026"
+
+
+def opencode_parse_argv(argv):
+    """Return (session_id, forked, project_arg, is_subcommand) from OpenCode argv."""
+    session_id = None
+    forked = False
+    project = None
+    is_subcommand = False
+    after_dash = False
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if after_dash:
+            if project is None:
+                project = arg
+            index += 1
+            continue
+        if arg == "--":
+            after_dash = True
+            index += 1
+            continue
+        if arg == "--fork":
+            forked = True
+            index += 1
+            continue
+        if arg in ("-s", "--session") and index + 1 < len(argv):
+            session_id = argv[index + 1]
+            index += 2
+            continue
+        if arg.startswith("--session="):
+            session_id = arg.split("=", 1)[1]
+            index += 1
+            continue
+        if arg.startswith("-s="):
+            session_id = arg.split("=", 1)[1]
+            index += 1
+            continue
+        if arg in OPENCODE_VALUE_FLAGS:
+            index += 2
+            continue
+        if arg.startswith("-"):
+            index += 1
+            continue
+        if project is None:
+            if arg in OPENCODE_SUBCOMMANDS:
+                is_subcommand = True
+            else:
+                project = arg
+        index += 1
+    return session_id, forked, project, is_subcommand
+
+
+def opencode_db_info(proc):
+    """Return (db_path, home) for an OpenCode process.
+
+    `home` is set to XDG_DATA_HOME only when a non-default data directory is used
+    without OPENCODE_DB overriding the database path.
+    """
+    pid, cwd = proc["pid"], proc["cwd"]
+    custom_db = process_env(pid, "OPENCODE_DB")
+    xdg_data = process_env(pid, "XDG_DATA_HOME")
+
+    default_xdg = Path.home() / ".local" / "share"
+    if xdg_data:
+        base = Path(cwd) / Path(xdg_data).expanduser() if isinstance(cwd, str) else Path(xdg_data).expanduser()
+        try:
+            xdg_dir = base.resolve()
+        except OSError:
+            xdg_dir = base
+    else:
+        xdg_dir = default_xdg
+
+    open_db_path = None
+    for path in proc["files"]:
+        name = Path(path).name
+        if name == "opencode.db" or (name.startswith("opencode-") and name.endswith(".db")):
+            open_db_path = path
+            break
+
+    if open_db_path:
+        db_path = open_db_path
+    elif custom_db == ":memory:":
+        return None, None
+    elif custom_db:
+        path = Path(custom_db).expanduser()
+        db_path = str(path if path.is_absolute() else xdg_dir / "opencode" / path)
+    else:
+        db_path = str(xdg_dir / "opencode" / "opencode.db")
+
+    home = None
+    if not custom_db:
+        if xdg_data:
+            try:
+                if xdg_dir != default_xdg.resolve():
+                    home = str(xdg_dir)
+            except OSError:
+                home = str(xdg_dir)
+        elif open_db_path:
+            parent = Path(open_db_path).parent
+            try:
+                if parent.name == "opencode" and parent.parent.resolve() != default_xdg.resolve():
+                    home = str(parent.parent.resolve())
+            except OSError:
+                pass
+
+    return db_path, home
+
+
+def opencode_session_table(db):
+    """Return the OpenCode session table name, preferring migrated `session_v2`."""
+    try:
+        rows = db.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name IN ('session_v2', 'session')"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    names = {row[0] for row in rows}
+    if "session_v2" in names:
+        return "session_v2"
+    if "session" in names:
+        return "session"
+    return None
+
+
+def resolve_opencode(proc, db_cache):
+    if proc["app"] != "opencode" and Path(proc["program"] or "").name.lower() != "opencode":
+        return None
+
+    title, cwd, argv = proc["title"], proc["cwd"], proc["argv"]
+    session_arg, forked, project_arg, is_subcommand = opencode_parse_argv(argv)
+    shown = None
+    on_home = False
+    if isinstance(title, str):
+        if title == "OpenCode":
+            on_home = True
+        elif title.startswith("OC | "):
+            shown = title[5:] or None
+
+    # If the report plugin is active and the terminal title is truncated, avoid
+    # returning a truncated fallback title that would fight the full report title.
+    fallback_title = "" if (shown and shown.endswith("\u2026") and proc["app"] == "opencode") else (shown or "")
+
+    if is_subcommand:
+        return result("opencode", None, fallback_title)
+
+    if on_home:
+        return result("opencode", None)
+
+    project_dirs = []
+    if isinstance(cwd, str) and Path(cwd).is_absolute():
+        candidate = Path(cwd) / Path(project_arg).expanduser() if project_arg else Path(cwd)
+        paths = [candidate]
+        try:
+            paths.append(candidate.resolve())
+        except OSError:
+            pass
+        for path in paths:
+            s = str(path)
+            if s not in project_dirs:
+                project_dirs.append(s)
+
+    db_path, home = opencode_db_info(proc)
+    db = get_db(db_path, db_cache) if db_path else None
+    table = opencode_session_table(db) if db is not None else None
+
+    if session_arg and not forked:
+        if db is not None and table is not None:
+            try:
+                row = db.execute(
+                    f"SELECT id, title, directory FROM {table} WHERE id = ?",
+                    (session_arg,),
+                ).fetchone()
+            except sqlite3.Error:
+                row = None
+            if row:
+                cid, db_title, db_dir = row
+                db_title = db_title or ""
+                if shown is None or opencode_terminal_title(db_title) == shown:
+                    return result(
+                        "opencode",
+                        cid,
+                        db_title,
+                        home=home,
+                        cwd=db_dir or (project_dirs[0] if project_dirs else None),
+                    )
+        elif shown is None:
+            return result(
+                "opencode",
+                session_arg,
+                "",
+                home=home,
+                cwd=project_dirs[0] if project_dirs else None,
+            )
+
+    if not shown:
+        return result("opencode", None)
+
+    if db is None or table is None or not project_dirs:
+        return result("opencode", None, fallback_title)
+
+    try:
+        placeholders = ",".join("?" for _ in project_dirs)
+        rows = db.execute(
+            f"SELECT id, title, directory FROM {table} "
+            f"WHERE directory IN ({placeholders}) AND parent_id IS NULL AND time_archived IS NULL",
+            project_dirs,
+        ).fetchall()
+    except sqlite3.Error:
+        return result("opencode", None, fallback_title)
+
+    matches = [
+        (cid, db_title or "", db_dir)
+        for cid, db_title, db_dir in rows
+        if opencode_terminal_title(db_title or "") == shown
+    ]
+    if len(matches) == 1:
+        cid, db_title, db_dir = matches[0]
+        return result("opencode", cid, db_title, home=home, cwd=db_dir)
+
+    if matches:
+        unique_titles = {db_title for _, db_title, _ in matches}
+        if len(unique_titles) == 1:
+            return result("opencode", None, next(iter(unique_titles)))
+
+    return result("opencode", None, fallback_title)
+
+
 # Ordered list of harness resolvers. Each resolver receives `proc` and `db_cache`
 # (for `get_db()`). `proc` holds `pid`, `program`, `argv`, `cwd`, the paths of its
 # open `files`, and the subset `written` that it opened for writing. A resolver
@@ -533,6 +779,7 @@ HARNESSES = [
     resolve_report,
     resolve_codex,
     resolve_pi,
+    resolve_opencode,
     resolve_fast_agent,
     resolve_jetski,
 ]

@@ -2,9 +2,9 @@
 
 Automatically names each Herdr tab after the agent conversation running in it. Reads the terminal status report (OSC 7501) first for ~1-second updates and falls back to `sessions.py` when the report has no title. Manual tab renames stay until the conversation's title changes, and sub-agent terminals take their parent conversation's title.
 
-**Supported harnesses:** Jetski, Codex, Claude Code, Pi, and fast-agent
+**Supported harnesses:** Jetski, Codex, Claude Code, Pi, OpenCode, and fast-agent
 
-Codex, Pi, and fast-agent work without setup. See the
+Codex, Pi, OpenCode, and fast-agent work without setup. See the
 [session reporting guide](#claude-code-setup) for Claude Code setup
 and the requirements for matching saved sessions.
 

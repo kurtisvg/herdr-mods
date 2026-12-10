@@ -59,6 +59,11 @@ const HARNESSES = {
     command: "fast-agent",
     resumeArgs: ({ id, home }) => ["go", ...(home ? ["--home", home] : []), "--resume", id],
   },
+  opencode: {
+    command: "opencode",
+    resumeArgs: ({ id }) => ["--session", id],
+    homeVar: "XDG_DATA_HOME",
+  },
 };
 
 // Command that starts an agent CLI on each machine name ("" means this computer).

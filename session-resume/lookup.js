@@ -136,7 +136,7 @@ export class Lookup {
     const currentTitles = new Map(panes().map((pane) => [pane.terminal, pane.title]));
     for (const terminal of terminals()) {
       const session = found[terminal.address];
-      if (!session || (session.harness !== "codex" && session.harness !== "pi")) continue;
+      if (!session || !["codex", "pi", "opencode"].includes(session.harness)) continue;
       const title = terminal.title || currentTitles.get(terminal.address) || null;
       if (stableTitle(title) !== stableTitle(session.terminalTitle)) {
         delete found[terminal.address];

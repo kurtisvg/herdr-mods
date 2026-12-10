@@ -4,9 +4,9 @@ Enables resume sessions when the machine running `herdr-hc` restarts. Provides a
 "Resume" button when resumable sessions are found. Remembers missing terminals for 7
 days and skips conversations already running in another terminal.
 
-**Supported harnesses:** Jetski, Codex, Claude Code, Pi, and fast-agent
+**Supported harnesses:** Jetski, Codex, Claude Code, Pi, OpenCode, and fast-agent
 
-Codex, Pi, and fast-agent work without setup. See the
+Codex, Pi, OpenCode, and fast-agent work without setup. See the
 [session reporting guide](../session-rename/README.md#claude-code-setup) for Claude Code setup and the
 requirements for matching saved sessions.
 
@@ -68,3 +68,6 @@ requirements for matching saved sessions.
 - Pi recovery requires a unique saved session with that name in the configured
   session directory for the working directory. Duplicate names and ephemeral
   sessions can still name the tab.
+- OpenCode recovery matches the session passed via `-s`/`--session` (unless
+  switched inside the TUI) or a unique saved root session matching the terminal
+  title in the working directory.
