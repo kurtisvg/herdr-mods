@@ -241,12 +241,14 @@ test("formatReview writes the message the agent gets", () => {
       "",
       "[c2] README.md:3",
       "> Run `make all`",
+      "",
       "The target is `make build`.",
       "",
       "[c1] src/app.py:12-14",
       "> f = open(path)",
       ">",
       "> return f.read()",
+      "",
       "Close the file;",
       "use a with block.",
     ].join("\n"),
@@ -261,7 +263,7 @@ test("formatReview with one file and no note", () => {
       { id: "c1", path: "a", from: 1, to: 1, removed: true, quote: ["x"], text: "why?" },
     ],
   });
-  assert.equal(text, "Review comments (1 file) in /repo\n\n[c1] a:1 (removed)\n> x\nwhy?");
+  assert.equal(text, "Review comments (1 file) in /repo\n\n[c1] a:1 (removed)\n> x\n\nwhy?");
 });
 
 test("formatReview asks for replies when given a folder, and marks follow-ups and reopened comments", () => {
@@ -302,14 +304,17 @@ test("formatReview asks for replies when given a folder, and marks follow-ups an
       "",
       "[c3] a:1",
       "> x",
+      "",
       "new comment",
       "",
       "[c1] a:5 (follow-up)",
       "> y",
+      "",
       "Not what I meant.",
       "",
       "[c2] b:2 (reopened)",
       "> z",
+      "",
       "second comment",
     ].join("\n"),
   );

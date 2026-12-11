@@ -321,6 +321,7 @@ export function formatReview({ root, note, comments, replies }) {
       "",
       `[${c.id}] ${where(c)}${tag}`,
       ...shortQuote(c.quote).map((line) => (line ? `> ${line}` : ">")),
+      "",
       (sent && c.reply ? c.reply : c.text).trim(),
     );
   }
