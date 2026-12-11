@@ -2643,9 +2643,14 @@ export class Panel {
     const { from, to } = sel.range
       ? segmentOffsetToLines(seg, sel.range.start, sel.range.end)
       : { from: seg.from, to: seg.to };
+    const sourceExcerpt =
+      sel.range && sel.range.end > sel.range.start
+        ? seg.text.slice(sel.range.start, sel.range.end)
+        : text;
     this.mdSelection = {
       segId: seg.id,
       text,
+      excerpt: sourceExcerpt,
       from,
       to,
       start: sel.range?.start ?? null,
@@ -2655,22 +2660,18 @@ export class Panel {
     cx.notify();
   }
 
-  commentOnRange(from, to, quoteText, cx) {
+  commentOnRange(from, to, excerptText, cx) {
     if (!this.open || !this.rows.length) return;
     const clampedFrom = Math.max(1, Math.min(this.rows.length, from));
     const clampedTo = Math.max(clampedFrom, Math.min(this.rows.length, to));
     this.anchor = clampedFrom - 1;
     this.head = clampedTo - 1;
     this.select();
-    if (this.pick && quoteText) {
-      const quoteLines = String(quoteText)
-        .replace(/\r\n?/g, "\n")
-        .split("\n")
-        .map((l) => l.trimEnd())
-        .filter((l, idx, arr) => l.length > 0 || (idx > 0 && idx < arr.length - 1));
-      if (quoteLines.length) {
-        this.pick = { ...this.pick, quote: quoteLines };
-      }
+    // Keep `this.pick.quote` as the exact raw source lines so `outdated()`
+    // accurately detects file edits; store the highlighted passage separately
+    // in `excerpt` for inline `.highlight_range()` precision.
+    if (this.pick && excerptText && String(excerptText).trim()) {
+      this.pick = { ...this.pick, excerpt: String(excerptText).trim() };
     }
     this.mdSelection = null;
     if (this.pick) this.focus(this.draft);
@@ -2679,8 +2680,8 @@ export class Panel {
 
   startSelectionComment(cx) {
     if (!this.mdSelection) return;
-    const { from, to, text } = this.mdSelection;
-    this.commentOnRange(from, to, text, cx);
+    const { from, to, excerpt, text } = this.mdSelection;
+    this.commentOnRange(from, to, excerpt || text, cx);
   }
 
   openReader() {
@@ -2996,7 +2997,8 @@ export class Panel {
         // Highlight existing comments overlapping this segment.
         for (const c of fileComments) {
           if (c.removed || c.to < seg.from || c.from > seg.to) continue;
-          const quoteHint = Array.isArray(c.quote) ? c.quote.join("\n") : null;
+          const quoteHint =
+            c.excerpt ?? (Array.isArray(c.quote) ? c.quote.join("\n") : null);
           const range = segmentLinesToOffset(seg, c.from, c.to, quoteHint);
           if (!range) continue;
           const resolved = stateOf(c) === "resolved";
@@ -3015,9 +3017,9 @@ export class Panel {
           this.pick.to >= seg.from &&
           this.pick.from <= seg.to
         ) {
-          const quoteHint = Array.isArray(this.pick.quote)
-            ? this.pick.quote.join("\n")
-            : null;
+          const quoteHint =
+            this.pick.excerpt ??
+            (Array.isArray(this.pick.quote) ? this.pick.quote.join("\n") : null);
           const range = segmentLinesToOffset(
             seg,
             this.pick.from,
