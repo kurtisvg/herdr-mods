@@ -4,11 +4,11 @@
 import { div, image } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { settings } from "herdr";
-import { splitMarkdown, pictureFile } from "./model.js";
+import { markdownPreviewSegments, pictureFile } from "./model.js";
 import { CACHE } from "./pictures.js";
 import { DiagramViews } from "./diagram-view.js";
 
-const PAGE = 920; // maximum text-column width in pixels
+const PAGE = 820; // maximum text-column width in pixels
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 function renderFrontmatterValue(value, t) {
@@ -155,7 +155,7 @@ export class MarkdownDoc {
     }
     this.text = text;
     this.themeSig = sig;
-    this.segments = splitMarkdown(text, (src) =>
+    this.segments = markdownPreviewSegments(text, (src) =>
       this.on ? null : pictureFile(src, this.dir),
     );
     return true;
@@ -337,8 +337,8 @@ export class MarkdownDoc {
           .max_w(PAGE)
           .mx_auto()
           .p(pad)
-          .gap(10)
-          .text_size(14)
+          .gap(14)
+          .text_size(14.5)
           .children(
             this.segments.map((s, i) => {
               if (s.kind === "frontmatter") {

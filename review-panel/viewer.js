@@ -20,6 +20,7 @@ import {
   spaces,
   checking,
   watchFolder,
+  closeOverlay,
 } from "herdr";
 import {
   isMarkdown,
@@ -168,10 +169,13 @@ export class Viewer {
     this.error = null;
     if (!this.editor) {
       const t = theme();
+      const usesTabs = /(?:^|\n)\t/.test(text);
       this.editor = EditorState.new({
         language: editorLanguage(file),
         readonly: true,
         soft_wrap: false,
+        tab_size: usesTabs ? 4 : 2,
+        hard_tabs: usesTabs,
         value: text,
         font_family: settings().font_family,
         font_size: 12,
@@ -186,6 +190,8 @@ export class Viewer {
         },
       });
     } else if (text !== this.text) {
+      const usesTabs = /(?:^|\n)\t/.test(text);
+      this.editor.set_tab_size(usesTabs ? 4 : 2, usesTabs);
       this.editor.set_value(text);
     }
     this.text = text;
@@ -309,6 +315,26 @@ export class Viewer {
                 ? "Drawing 1 diagram…"
                 : `Drawing ${pending} diagrams…`,
             ),
+        ),
+      )
+      .when(Boolean(props()?.overlay), (el) =>
+        el.child(
+          div()
+            .id("mv-close")
+            .h(24)
+            .px(8)
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(6)
+            .border_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .text_size(11.5)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => closeOverlay(props().overlay))
+            .child("Close"),
         ),
       );
 

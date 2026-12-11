@@ -33,6 +33,10 @@ import {
   resolveFileMode,
   parseFrontmatter,
   markdownBlocks,
+  markdownPreviewSegments,
+  segmentOffsetToLines,
+  segmentLinesToOffset,
+  parseDiffChangedLines,
   wrapParagraphBlock,
   bareFences,
   blockFor,
@@ -2319,4 +2323,80 @@ test("resolveFileMode picks defaults and migrates legacy mdMode/commenting recor
   assert.equal(resolveFileMode({ mdMode: "edit" }, "README.md", false), "edit");
   assert.equal(resolveFileMode({ commenting: true }, "app.js", false), "comment");
   assert.equal(resolveFileMode({ commenting: false }, "app.js", true), "edit");
+});
+
+test("markdownPreviewSegments keeps prose continuous while splitting around frontmatter, mermaid, and break lines", () => {
+  const md = [
+    "---",
+    "title: Spec",
+    "---",
+    "# Intro",
+    "",
+    "First **bold** paragraph.",
+    "Second line of first paragraph.",
+    "",
+    "Second paragraph.",
+    "",
+    "```go",
+    "func main() {}",
+    "```",
+    "",
+    "```mermaid",
+    "graph TD;",
+    "  A-->B;",
+    "```",
+    "",
+    "Closing line.",
+  ].join("\n");
+
+  const segs = markdownPreviewSegments(md, null, [7]);
+  assert.deepEqual(
+    segs.map((s) => [s.kind, s.from, s.to]),
+    [
+      ["frontmatter", 1, 3],
+      ["md", 4, 7],
+      ["md", 9, 13],
+      ["mermaid", 15, 18],
+      ["md", 20, 20],
+    ],
+  );
+  // Preserves fenced code language info for syntax highlighting
+  assert.match(segs[2].text, /```go/);
+
+  const idx = segs[1].text.indexOf("bold");
+  assert.deepEqual(segmentOffsetToLines(segs[1], idx, idx + 4), {
+    from: 6,
+    to: 6,
+  });
+
+  const hl = segmentLinesToOffset(segs[1], 6, 6, "bold");
+  assert.equal(segs[1].text.slice(hl.start, hl.end), "bold");
+
+  const lineHl = segmentLinesToOffset(segs[1], 6, 7);
+  assert.equal(
+    segs[1].text.slice(lineHl.start, lineHl.end),
+    "First **bold** paragraph.\nSecond line of first paragraph.",
+  );
+});
+
+test("parseDiffChangedLines distinguishes pure additions from modified lines", () => {
+  const diff = [
+    "diff --git a/doc.md b/doc.md",
+    "--- a/doc.md",
+    "+++ b/doc.md",
+    "@@ -2,0 +3,2 @@",
+    "+added one",
+    "+added two",
+    "@@ -8,1 +10,3 @@",
+    "-old",
+    "+new 1",
+    "+new 2",
+    "+new 3",
+    "@@ -15,2 +19,0 @@",
+    "-deleted only",
+  ].join("\n");
+
+  const { added, modified } = parseDiffChangedLines(diff);
+  assert.deepEqual([...added], [3, 4]);
+  assert.deepEqual([...modified], [10, 11, 12]);
 });

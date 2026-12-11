@@ -2294,6 +2294,263 @@ export function splitMarkdown(text, where) {
   return out;
 }
 
+// Splits a markdown file into continuous, comment-aware segments for the
+// unified Markdown preview (`panel.js`). Unlike `markdownBlocks()` +
+// `wrapParagraphBlock()`, prose/headings/lists/code/tables remain whole
+// continuous `TextView.markdown` chunks with exact 1-based source line mapping,
+// splitting only around frontmatter, Mermaid diagrams, local pictures, and
+// safe top-level block boundaries right after commented lines or diff hunks.
+export function markdownPreviewSegments(text, where, splitAfterLines = null) {
+  const out = [];
+  const step = createFenceScanner();
+  const breaks = splitAfterLines ? new Set(splitAfterLines) : null;
+  let mdLines = [];
+  let mdNums = [];
+  let pendingBreak = false;
+  let mermaidBody = null;
+  let mermaidFrom = 0;
+  let held = [];
+  let heldFrom = 0;
+  let heldTo = 0;
+  let gap = false;
+
+  const flush = () => {
+    while (mdLines.length && !mdLines[0].trim()) {
+      mdLines.shift();
+      mdNums.shift();
+    }
+    while (mdLines.length && !mdLines[mdLines.length - 1].trim()) {
+      mdLines.pop();
+      mdNums.pop();
+    }
+    if (!mdLines.length) {
+      pendingBreak = false;
+      return;
+    }
+    const chunk = mdLines.join("\n");
+    if (chunk.trim()) {
+      const lineStarts = [];
+      let off = 0;
+      const chunkLines = chunk.split("\n");
+      for (let k = 0; k < chunkLines.length; k++) {
+        lineStarts.push(off);
+        off += chunkLines[k].length + 1;
+      }
+      out.push({
+        kind: "md",
+        from: mdNums[0],
+        to: mdNums[mdNums.length - 1],
+        text: chunk,
+        lineNumbers: mdNums.slice(),
+        lineStarts,
+        id: textKey(chunk),
+      });
+    }
+    mdLines = [];
+    mdNums = [];
+    pendingBreak = false;
+  };
+
+  const settle = () => {
+    if (!held.length) return;
+    flush();
+    out.push({
+      kind: "pictures",
+      from: heldFrom,
+      to: heldTo,
+      items: held,
+      id: textKey(held.map((p) => `${p.path}\n${p.alt}`).join("\n")),
+    });
+    held = [];
+    heldFrom = 0;
+    heldTo = 0;
+  };
+
+  const diagram = (code, open, from, to) =>
+    out.push({ kind: "mermaid", code, open, from, to });
+
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let startLine = 0;
+  const fm = parseFrontmatterLines(lines);
+  if (fm) {
+    out.push({
+      kind: "frontmatter",
+      from: 1,
+      to: fm.endLine,
+      entries: fm.entries,
+      id: textKey(lines.slice(0, fm.endLine).join("\n")),
+    });
+    startLine = fm.endLine;
+  }
+
+  for (let i = startLine; i < lines.length; i++) {
+    const lineNum = i + 1;
+    const line = lines[i];
+    const r = step(line);
+    if (mermaidBody !== null) {
+      if (r.kind === "inside") {
+        mermaidBody.push(line);
+        continue;
+      }
+      diagram(
+        mermaidBody.join("\n"),
+        r.kind !== "close",
+        mermaidFrom,
+        r.kind === "close" ? lineNum : Math.max(mermaidFrom, lineNum - 1),
+      );
+      mermaidBody = null;
+      if (r.kind === "close") continue;
+    }
+    if (r.kind === "inside" || r.kind === "close") {
+      mdLines.push(line);
+      mdNums.push(lineNum);
+      if (breaks?.has(lineNum)) pendingBreak = true;
+      continue;
+    }
+    if (!line.trim()) {
+      gap = true;
+      if (pendingBreak && mdLines.length) {
+        flush();
+      } else {
+        mdLines.push(line);
+        mdNums.push(lineNum);
+      }
+      continue;
+    }
+
+    if (gap && !/^[ \t]/.test(line)) settle();
+    gap = false;
+
+    if (r.kind === "blank") {
+      mdLines.push(line);
+      mdNums.push(lineNum);
+      continue;
+    }
+    if (r.kind === "open") {
+      const drawable = r.fence.quote === 0 && /^ {0,3}[`~]/.test(line);
+      if (drawable && r.fence.lang.toLowerCase() === "mermaid") {
+        settle();
+        flush();
+        mermaidBody = [];
+        mermaidFrom = lineNum;
+      } else {
+        mdLines.push(line);
+        mdNums.push(lineNum);
+        if (breaks?.has(lineNum)) pendingBreak = true;
+      }
+      continue;
+    }
+    // Split before a new ATX heading if a break was pending on the previous block.
+    if (pendingBreak && /^ {0,3}#{1,6}[ \t]/.test(line)) {
+      flush();
+    }
+    if (r.code || !where) {
+      mdLines.push(line);
+      mdNums.push(lineNum);
+      if (breaks?.has(lineNum)) pendingBreak = true;
+      continue;
+    }
+    const prevHeldLen = held.length;
+    const kept = liftLine(line, where, held);
+    if (held.length > prevHeldLen) {
+      if (!heldFrom) heldFrom = lineNum;
+      heldTo = lineNum;
+    }
+    if (kept !== null) {
+      mdLines.push(kept);
+      mdNums.push(lineNum);
+      if (breaks?.has(lineNum)) pendingBreak = true;
+    }
+  }
+  if (mermaidBody !== null) {
+    diagram(mermaidBody.join("\n"), true, mermaidFrom, lines.length);
+  }
+  settle();
+  flush();
+  return out;
+}
+
+// Converts a UTF-16 offset range `[start, end)` within a `md` segment's text
+// back into 1-based inclusive source line numbers `{ from, to }`.
+export function segmentOffsetToLines(seg, start, end) {
+  if (!seg?.lineStarts?.length || !seg?.lineNumbers?.length) {
+    return { from: seg?.from ?? 1, to: seg?.to ?? 1 };
+  }
+  const starts = seg.lineStarts;
+  const nums = seg.lineNumbers;
+  const maxOff = seg.text.length;
+  const s = Math.max(0, Math.min(maxOff, Number(start) || 0));
+  const e = Math.max(s, Math.min(maxOff, Number(end) || s));
+  const lineAt = (off) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    return nums[lo];
+  };
+  const from = lineAt(s);
+  const to = lineAt(e > s ? e - 1 : s);
+  return { from: Math.min(from, to), to: Math.max(from, to) };
+}
+
+// Converts a 1-based inclusive line range `[from, to]` (or optional exact quote)
+// into a UTF-16 offset range `{ start, end }` inside a `md` segment's text for
+// `TextView.markdown().highlight_range(start, end, color)`.
+export function segmentLinesToOffset(seg, from, to, quote = null) {
+  if (!seg || seg.kind !== "md" || !seg.lineNumbers?.length) return null;
+  const nums = seg.lineNumbers;
+  const starts = seg.lineStarts;
+  let firstIdx = -1;
+  let lastIdx = -1;
+  for (let i = 0; i < nums.length; i++) {
+    if (nums[i] >= from && nums[i] <= to) {
+      if (firstIdx < 0) firstIdx = i;
+      lastIdx = i;
+    }
+  }
+  if (firstIdx < 0) return null;
+  const blockStart = starts[firstIdx];
+  const blockEnd =
+    lastIdx + 1 < starts.length
+      ? Math.max(blockStart, starts[lastIdx + 1] - 1)
+      : seg.text.length;
+  if (quote && typeof quote === "string") {
+    const q = quote.trim();
+    if (q) {
+      const slice = seg.text.slice(blockStart, blockEnd);
+      const rel = slice.indexOf(q);
+      if (rel >= 0) {
+        return { start: blockStart + rel, end: blockStart + rel + q.length };
+      }
+    }
+  }
+  return blockEnd > blockStart ? { start: blockStart, end: blockEnd } : null;
+}
+
+// Parses `git diff --unified=0` output into sets of 1-based new-file line numbers
+// that were purely added vs modified.
+export function parseDiffChangedLines(diffText) {
+  const added = new Set();
+  const modified = new Set();
+  if (!diffText) return { added, modified };
+  for (const line of String(diffText).split("\n")) {
+    const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (!m) continue;
+    const oldCount = m[2] === undefined ? 1 : Number(m[2]);
+    const newStart = Number(m[3]);
+    const newCount = m[4] === undefined ? 1 : Number(m[4]);
+    if (newCount === 0) continue;
+    const target = oldCount === 0 ? added : modified;
+    for (let k = 0; k < newCount; k++) {
+      target.add(newStart + k);
+    }
+  }
+  return { added, modified };
+}
+
 // ---------------------------------------------------------------- markdown wrapping
 
 function scanCodeSpan(text, start) {

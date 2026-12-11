@@ -45,6 +45,7 @@ import {
   shared,
   setShared,
   checking,
+  openOverlay,
 } from "herdr";
 import {
   untab,
@@ -76,6 +77,10 @@ import {
   isMarkdown,
   resolveFileMode,
   markdownBlocks,
+  markdownPreviewSegments,
+  segmentOffsetToLines,
+  segmentLinesToOffset,
+  parseDiffChangedLines,
   wrapParagraphBlock,
   bareFences,
   blockFor,
@@ -342,6 +347,11 @@ export class Panel {
     this.fileMode = "comment"; // "comment" | "edit" | "comments" in Files
     this.confirmDeleteAll = null;
     this.blocks = null;
+    this.mdSource = null;
+    this.mdSelection = null; // { text, from, to, start, end, segId }
+    this.diffChanged = null; // { added: Set<number>, modified: Set<number> }
+    this.previewCacheKey = null;
+    this.previewSegments = null;
     this.shownTexts = new WeakMap(); // block -> { text, key }, see shownText
     this.frontmatterOpen = true;
     this.anchorBlock = null;
@@ -1180,14 +1190,18 @@ export class Panel {
   applyLocalText(root, path, text, cx) {
     this.rows = fileRows(text);
     if (isMarkdown(path) && this.fileMode === "comment") {
+      this.mdSource = text;
+      this.previewCacheKey = null;
       const dir = fullFilePath(root, path).replace(/\/[^/]*$/, "");
-      this.blocks = markdownBlocks(text, (src) => pictureFile(src, dir));
+      this.blocks = markdownPreviewSegments(text, (src) => pictureFile(src, dir));
       const blocks = this.blocks;
       cx.spawn(async (cx) => {
         await this.illustrate(blocks, cx);
       });
     } else if (!isMarkdown(path)) {
       this.blocks = null;
+      this.mdSource = null;
+      this.previewCacheKey = null;
     }
   }
 
@@ -1233,10 +1247,13 @@ export class Panel {
     this.savedFlash = false;
     this.conflictDisk = null;
     this.saveError = null;
+    const usesTabs = /(?:^|\n)\t/.test(text);
     this.editor = EditorState.new({
       language: editorLanguage(path),
       readonly: !this.canEdit,
       soft_wrap: isMarkdown(path),
+      tab_size: usesTabs ? 4 : 2,
+      hard_tabs: usesTabs,
       value: text,
       font_family: settings().font_family,
       font_size: 12,
@@ -1349,6 +1366,11 @@ export class Panel {
     this.revealRow = null;
     this.revealBlock = null;
     this.blocks = null;
+    this.mdSource = null;
+    this.mdSelection = null;
+    this.diffChanged = null;
+    this.previewCacheKey = null;
+    this.previewSegments = null;
     this.frontmatterOpen = true;
     this.anchorBlock = null;
     this.headBlock = null;
@@ -1428,7 +1450,11 @@ export class Panel {
 
   async illustrate(blocks, cx) {
     this.diagramSig = this.diagrams.signature();
-    const paths = blocks.flatMap((b) => (b.pictures ?? []).map((p) => p.path));
+    const paths = blocks.flatMap((b) =>
+      (b.pictures ?? (b.kind === "pictures" ? b.items : null) ?? []).map(
+        (p) => p.path,
+      ),
+    );
     const codes = blocks
       .filter((b) => b.kind === "mermaid" && b.code.trim())
       .map((b) => b.code);
@@ -1527,14 +1553,19 @@ export class Panel {
     }
     this.fileMode = mode;
     this.hoveredBlock = null;
+    this.mdSelection = null;
     if (mode === "edit" || mode === "comments") {
       this.blocks = null;
+      this.mdSource = null;
+      this.previewCacheKey = null;
       this.cancel();
     } else {
       this.rows = fileRows(liveText);
       if (isMarkdown(this.open.path)) {
+        this.mdSource = liveText;
+        this.previewCacheKey = null;
         const dir = fullFilePath(this.root, this.open.path).replace(/\/[^/]*$/, "");
-        this.blocks = markdownBlocks(
+        this.blocks = markdownPreviewSegments(
           liveText,
           this.on ? null : (src) => pictureFile(src, dir),
         );
@@ -1544,6 +1575,8 @@ export class Panel {
         });
       } else {
         this.blocks = null;
+        this.mdSource = null;
+        this.previewCacheKey = null;
       }
       if (prev === "edit") {
         this.carryEditorSelection(liveText);
@@ -1653,12 +1686,43 @@ export class Panel {
           (open.view === "changes" ? !this.raw : this.fileMode === "comment");
         if (drawnNow) {
           const dir = resolvedPath.replace(/\/[^/]*$/, "");
-          blocks = markdownBlocks(
+          blocks = markdownPreviewSegments(
             live,
             on ? null : (src) => pictureFile(src, dir),
           );
+          if (open.view === "changes" && change) {
+            if (change.fresh || (!this.hasHead && change.status === "A")) {
+              const added = new Set();
+              for (let ln = 1; ln <= rows.length; ln++) added.add(ln);
+              this.diffChanged = { added, modified: new Set() };
+            } else {
+              const dArgs = [
+                ...READ,
+                "diff",
+                ...(this.hasHead ? ["HEAD"] : []),
+                "--unified=0",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--",
+                open.path,
+              ];
+              const dr = await exec("git", dArgs, { cwd: root, on }).catch(() => null);
+              this.diffChanged =
+                dr && dr.code === 0 ? parseDiffChangedLines(dr.stdout) : null;
+            }
+          } else {
+            this.diffChanged = null;
+          }
+          if (this.current(context) && this.open === open && this.loadSeq === seq) {
+            this.mdSource = live;
+            this.previewCacheKey = null;
+          }
         } else if (change) {
+          this.diffChanged = null;
           for (const row of rows) row.kind = "+";
+        } else {
+          this.diffChanged = null;
         }
       }
     }
@@ -1689,6 +1753,7 @@ export class Panel {
     this.anchorBlock = null;
     this.headBlock = null;
     this.hoveredBlock = null;
+    this.mdSelection = null;
     this.dragging = false;
     if (this.start >= rows.length) this.start = 0;
   }
@@ -1800,6 +1865,7 @@ export class Panel {
     this.anchorBlock = null;
     this.headBlock = null;
     this.hoveredBlock = null;
+    this.mdSelection = null;
     this.dragging = false;
     this.copied = false;
     this.draft.set_value("");
@@ -2565,6 +2631,73 @@ export class Panel {
     });
   }
 
+  onMarkdownSelection(seg, sel, cx) {
+    if (!sel || !sel.text?.trim()) {
+      if (this.mdSelection?.segId === seg.id) {
+        this.mdSelection = null;
+        cx.notify();
+      }
+      return;
+    }
+    const text = sel.text.trim();
+    const { from, to } = sel.range
+      ? segmentOffsetToLines(seg, sel.range.start, sel.range.end)
+      : { from: seg.from, to: seg.to };
+    this.mdSelection = {
+      segId: seg.id,
+      text,
+      from,
+      to,
+      start: sel.range?.start ?? null,
+      end: sel.range?.end ?? null,
+      localPosition: sel.local_position ?? null,
+    };
+    cx.notify();
+  }
+
+  commentOnRange(from, to, quoteText, cx) {
+    if (!this.open || !this.rows.length) return;
+    const clampedFrom = Math.max(1, Math.min(this.rows.length, from));
+    const clampedTo = Math.max(clampedFrom, Math.min(this.rows.length, to));
+    this.anchor = clampedFrom - 1;
+    this.head = clampedTo - 1;
+    this.select();
+    if (this.pick && quoteText) {
+      const quoteLines = String(quoteText)
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((l) => l.trimEnd())
+        .filter((l, idx, arr) => l.length > 0 || (idx > 0 && idx < arr.length - 1));
+      if (quoteLines.length) {
+        this.pick = { ...this.pick, quote: quoteLines };
+      }
+    }
+    this.mdSelection = null;
+    if (this.pick) this.focus(this.draft);
+    cx.notify();
+  }
+
+  startSelectionComment(cx) {
+    if (!this.mdSelection) return;
+    const { from, to, text } = this.mdSelection;
+    this.commentOnRange(from, to, text, cx);
+  }
+
+  openReader() {
+    if (!this.open || !this.root) return;
+    openOverlay({
+      mod: "review-panel",
+      kind: "dialog",
+      width: 0.88,
+      height: 0.9,
+      props: {
+        role: "viewer",
+        file: fullFilePath(this.root, this.open.path),
+        on: this.on,
+      },
+    });
+  }
+
   // The markdown text that a block shows, with the key of its text view. Every
   // render draws all blocks on the page, and hovering a block renders again.
   // A block does not change after it is built, so its text is prepared once.
@@ -2578,242 +2711,245 @@ export class Panel {
     return shown;
   }
 
-  drawn(t, comments, mono, boxWidth) {
-    const QUOTE_BORDER = 3;
-    const QUOTE_PAD = 12;
-    const LIST_LEVEL_PAD = 18;
-    const rawBlocks = this.blocks;
+  drawn(t, comments, _mono, _boxWidth) {
     const out = [];
-    const under = new Map();
-    const lo =
-      this.anchor === null ? -1 : Math.min(this.anchor, this.head) + 1;
-    const hi =
-      this.anchor === null ? -1 : Math.max(this.anchor, this.head) + 1;
-    const room = Math.max(
-      120,
-      (this.size?.width ?? 360) - MD_HORIZONTAL_CHROME,
+    const panelWidth = this.size?.width ?? 480;
+    const padX = panelWidth < 460 ? 14 : 26;
+    const colMax = 780;
+    const colRoom = Math.max(160, Math.min(colMax, panelWidth) - padX * 2 - 12);
+
+    const fileComments = comments.filter((c) => c.path === this.open.path);
+    const anchorLines = fileComments
+      .filter((c) => !c.removed && Number.isFinite(c.to))
+      .map((c) => c.to);
+    if (this.pick && !this.editing && !this.replying && Number.isFinite(this.pick.to)) {
+      anchorLines.push(this.pick.to);
+    }
+
+    const diffAdded = this.diffChanged?.added;
+    const diffModified = this.diffChanged?.modified;
+    const hasDiffMarks = Boolean(
+      this.open?.view === "changes" &&
+      ((diffAdded && diffAdded.size > 0) || (diffModified && diffModified.size > 0)),
     );
-    const listPadFor = (b) => {
-      const depth = b.listDepth ?? 0;
-      if (!depth) return 0;
-      const quotePad = (b.quote ?? 0) * (QUOTE_BORDER + QUOTE_PAD);
-      const maxPad = Math.max(0, room - quotePad - 120);
-      return Math.min(depth * LIST_LEVEL_PAD, maxPad);
-    };
-    const end = this.start + PAGE;
-    if (
-      this.viewBlocksSource !== rawBlocks ||
-      this.viewBlocksRoom !== room ||
-      this.viewBlocksStart !== this.start
-    ) {
-      let paraGroups = 0;
-      const expanded = [];
-      for (const b of rawBlocks) {
-        const onPage = b.from - 1 >= this.start && b.from - 1 < end;
-        if (onPage && (b.para || b.listItem)) {
-          const listPad = listPadFor(b);
-          const blockRoom = Math.max(
-            120,
-            room - (b.quote ?? 0) * (QUOTE_BORDER + QUOTE_PAD) - listPad,
-          );
-          expanded.push(...wrapParagraphBlock(b, blockRoom, ++paraGroups));
-        } else {
-          expanded.push(b);
+    const diffBreakLines = [];
+    if (hasDiffMarks) {
+      const changedAll = new Set([...(diffAdded ?? []), ...(diffModified ?? [])]);
+      const sortedChanged = [...changedAll].sort((a, b) => a - b);
+      for (let k = 0; k < sortedChanged.length; k++) {
+        const ln = sortedChanged[k];
+        if (k === 0 || ln > sortedChanged[k - 1] + 1) {
+          if (ln > 1) diffBreakLines.push(ln - 1);
+        }
+        if (k === sortedChanged.length - 1 || sortedChanged[k + 1] > ln + 1) {
+          diffBreakLines.push(ln);
         }
       }
-      this.viewBlocksSource = rawBlocks;
-      this.viewBlocksRoom = room;
-      this.viewBlocksStart = this.start;
-      this.viewBlocks = expanded;
     }
-    const blocks = this.viewBlocks;
+
+    const allBreaks = [...new Set([...anchorLines, ...diffBreakLines])].sort((a, b) => a - b);
+    const dir = fullFilePath(this.root, this.open.path).replace(/\/[^/]*$/, "");
+    const cacheKey = `${this.mdSource ?? ""}\0${this.on ?? ""}\0${allBreaks.join(",")}`;
+    if (this.previewCacheKey !== cacheKey) {
+      this.previewSegments =
+        this.mdSource != null
+          ? markdownPreviewSegments(
+              this.mdSource,
+              this.on ? null : (src) => pictureFile(src, dir),
+              allBreaks.length ? allBreaks : null,
+            )
+          : (this.blocks ?? []);
+      this.previewCacheKey = cacheKey;
+    }
+    const segments = this.previewSegments ?? this.blocks ?? [];
+
     if (this.revealLine != null) {
-      this.revealBlock = blockFor(blocks, this.revealLine);
+      this.revealBlock = blockFor(segments, this.revealLine);
       this.revealLine = null;
     }
-    const palette = {
-      comment: t.dim,
-      string: t.ansi2,
-      keyword: t.ansi5,
-      fn: t.ansi4,
-      type: t.ansi3,
-      number: t.ansi1,
-      const: t.ansi6,
-    };
-    const push = (c, flag) => {
-      out.push(this.commentBox(c, t, boxWidth, flag));
+
+    const under = new Map();
+    const orphanComments = [];
+    for (const c of fileComments) {
+      const at = c.removed ? -1 : blockFor(segments, c.to);
+      if (at < 0) orphanComments.push(c);
+      else under.set(at, [...(under.get(at) ?? []), c]);
+    }
+
+    const wrapCentered = (child, { pt = 0, pb = 12 } = {}) =>
+      v_flex()
+        .w_full()
+        .max_w(colMax)
+        .mx_auto()
+        .px(padX)
+        .pt(pt)
+        .pb(pb)
+        .flex_none()
+        .child(child);
+
+    const pushComment = (c, flag) => {
+      out.push(
+        wrapCentered(this.commentBox(c, t, colRoom, flag), { pt: 2, pb: 10 }),
+      );
       if (this.reveal === c.id) {
         this.scroll.scroll_to_item(out.length - 1);
         this.reveal = null;
       }
     };
-    const pager = (id, label, start) =>
+
+    const link = (url, cx) => this.openLink(url, cx);
+    const note = (text) =>
+      div().w_full().text_size(12).text_color(t.dim).child(text);
+
+    const subtleCommentBtn = (id, from, to, quote) =>
       div()
         .id(id)
-        .w_full()
-        .h(26)
+        .h(22)
+        .px(7)
         .flex_none()
-        .px(12)
         .flex()
         .items_center()
+        .rounded(5)
+        .border_1()
+        .border_color(t.border)
         .cursor_pointer()
-        .bg(t.raised)
         .text_size(11)
-        .text_color(t.muted)
-        .hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => {
-          this.start = start;
-          this.anchor = null;
-          this.head = null;
-          this.anchorBlock = null;
-          this.headBlock = null;
-          this.hoveredBlock = null;
-          this.jump = "top";
-          cx.notify();
-        })
-        .child(label);
-    const link = (url, cx) => this.openLink(url, cx);
-    const note = (text) => div().w_full().text_size(11).text_color(t.dim).child(text);
+        .text_color(t.dim)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.commentOnRange(from, to, quote, cx))
+        .child("+ Comment");
 
     if (this.notice) {
       out.push(
-        div()
-          .flex_none()
-          .px(12)
-          .py(8)
-          .text_size(11)
-          .text_color(t.dim)
-          .child(this.notice),
-      );
-    }
-    for (const c of comments.filter((c) => c.path === this.open.path)) {
-      const at = c.removed ? -1 : blockFor(blocks, c.to);
-      if (at < 0) push(c, "not on a line shown here");
-      else under.set(at, [...(under.get(at) ?? []), c]);
-    }
-    if (this.start > 0) {
-      out.push(
-        pager(
-          "page-up",
-          `↑ Lines ${Math.max(1, this.start - PAGE + 1)} to ${this.start}`,
-          Math.max(0, this.start - PAGE),
+        wrapCentered(
+          div().text_size(12).text_color(t.dim).child(this.notice),
+          { pt: 14, pb: 8 },
         ),
       );
     }
+
+    for (const c of orphanComments) {
+      pushComment(c, "not on a line shown here");
+    }
+
     let diagramSlot = 0;
     const fileName = this.open?.path?.split("/").pop();
-    blocks.forEach((b, i) => {
-      const slot = b.kind === "mermaid" ? diagramSlot++ : -1;
-      if (b.from - 1 < this.start || b.from - 1 >= end) return;
-      const picked = hi >= b.from && lo <= b.to;
-      const quoteDepth = b.quote ?? 0;
-      const listPad = listPadFor(b);
-      const blockRoom = Math.max(
-        120,
-        room - quoteDepth * (QUOTE_BORDER + QUOTE_PAD) - listPad,
-      );
-      const prev = blocks[i - 1];
-      const next = blocks[i + 1];
-      const prevVisible =
-        Boolean(prev) && prev.from - 1 >= this.start && !under.get(i - 1)?.length;
-      const nextVisible =
-        Boolean(next) && next.from - 1 < end && !under.get(i)?.length;
+    const segCount = segments.length;
 
-      const wrapQuote = (inner, padTop, padBottom) => {
-        const joinedPrev = prevVisible && prev.quoteGroup === b.quoteGroup;
-        const joinedNext = nextVisible && next.quoteGroup === b.quoteGroup;
-        let quoted = v_flex()
+    segments.forEach((seg, i) => {
+      const isFirst = i === 0 && out.length === 0;
+      const isLast = i === segCount - 1 && !(under.get(i)?.length);
+      const pt = isFirst ? 18 : 0;
+      const pb = isLast ? 28 : 12;
+
+      let diffStatus = null;
+      if (hasDiffMarks) {
+        let hasAdded = false;
+        let hasMod = false;
+        for (let ln = seg.from; ln <= seg.to; ln++) {
+          if (diffModified?.has(ln)) hasMod = true;
+          else if (diffAdded?.has(ln)) hasAdded = true;
+        }
+        if (hasMod) diffStatus = "modified";
+        else if (hasAdded) diffStatus = "added";
+      }
+
+      const withDiffRail = (el) => {
+        if (!diffStatus) return el;
+        return v_flex()
+          .w_full()
+          .border_l(3)
+          .border_color(diffStatus === "added" ? t.ansi2 : t.accent)
+          .pl(12)
+          .child(el);
+      };
+
+      if (seg.kind === "frontmatter") {
+        const card = v_flex()
           .w_full()
           .gap(4)
-          .pt(padTop)
-          .pb(padBottom)
-          .text_color(t.muted)
-          .child(inner);
-        for (let d = 0; d < quoteDepth; d++) {
-          quoted = v_flex()
-            .w_full()
-            .border_l(QUOTE_BORDER)
-            .border_color(t.border)
-            .pl(QUOTE_PAD)
-            .child(quoted);
-        }
-        return { quoted, joinedPrev, joinedNext };
-      };
-
-      const pushBlockRow = (
-        content,
-        {
-          mt = 0,
-          mb = 0,
-          pt = 0,
-          pb = 0,
-          gutterH = 20,
-          gutterMt = 1,
-          stretch = false,
-          highlightRow = false,
-        } = {},
-      ) => {
-        const showGutter = this.hoveredBlock === i || picked;
-        const gutter = h_flex()
-          .id(`block-add-${i}`)
-          .w(20)
-          .h(gutterH)
-          .mt(gutterMt)
-          .flex_none()
-          .items_center()
-          .justify_center()
-          .rounded(4)
-          .text_size(12)
-          .cursor_pointer()
-          .text_color(picked ? t.accent : t.dim)
-          .when(showGutter, (e) =>
-            e
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .child("+"),
-          )
-          .on_mouse_down("left", (e, cx) => this.pressBlock(i, e, cx));
-        out.push(
-          h_flex()
-            .id(`block-${i}`)
-            .w_full()
-            .flex_none()
-            .when(!stretch, (e) => e.items_start())
-            .when(stretch, (e) => e.items_stretch())
-            .gap(6)
-            .mt(mt)
-            .mb(mb)
-            .pt(pt)
-            .pb(pb)
-            .pl(6)
-            .pr(16)
-            .when(highlightRow && picked, (e) => e.bg(t.selected))
-            .on_hover((over, cx) => this.hoverBlock(i, over, cx))
-            .on_mouse_move((_e, cx) => this.dragBlock(i, cx))
-            .child(gutter)
-            .child(
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .when(stretch, (e) => e.justify_center())
-                .text_size(13)
-                .child(content),
+          .child(
+            frontmatterCard(
+              `review-frontmatter-${i}`,
+              seg.entries,
+              this.frontmatterOpen,
+              (cx) => {
+                this.frontmatterOpen = !this.frontmatterOpen;
+                cx.notify();
+              },
+              t,
             ),
-        );
-        if (this.revealBlock === i) {
-          this.scroll.scroll_to_item(out.length - 1);
-          this.revealBlock = null;
+          );
+        out.push(wrapCentered(withDiffRail(card), { pt, pb }));
+      } else if (seg.kind === "mermaid") {
+        const slot = diagramSlot++;
+        const slotKey = `${this.open.path}#${slot}`;
+        const picture = this.diagrams.get(seg.code, slotKey);
+        const body = [];
+        if (picture?.path) {
+          body.push(
+            this.diagramViews.renderCard({
+              id: `panel-diagram-${i}`,
+              key: slotKey,
+              diagram: picture,
+              theme: t,
+              width: colRoom,
+              expandable: true,
+              title: fileName
+                ? `${fileName} — Diagram ${slot + 1}`
+                : `Diagram ${slot + 1}`,
+            }),
+          );
+        } else if (picture?.pending) {
+          body.push(
+            note("Drawing diagram…"),
+            TextView.markdown(
+              `review-md-mermaid-${i}-${textKey(seg.code)}`,
+              `\`\`\`\n${seg.code}\n\`\`\``,
+            ).selectable(true),
+          );
+        } else if (picture?.error) {
+          body.push(
+            TextView.markdown(
+              `review-md-mermaid-${i}-${textKey(seg.code)}`,
+              `\`\`\`\n${seg.code}\n\`\`\``,
+            ).selectable(true),
+            note(`Diagram not drawn: ${picture.error}`),
+          );
+        } else {
+          body.push(
+            TextView.markdown(
+              `review-md-mermaid-${i}-${textKey(seg.code)}`,
+              `\`\`\`\n${seg.code}\n\`\`\``,
+            ).selectable(true),
+          );
         }
-        for (const c of under.get(i) ?? []) push(c);
-      };
-
-      const renderPictures = () =>
-        h_flex()
+        const footer = h_flex()
+          .w_full()
+          .justify_end()
+          .pt(4)
+          .child(
+            subtleCommentBtn(
+              `md-comment-diagram-${i}`,
+              seg.from,
+              seg.to,
+              `Mermaid diagram ${slot + 1}`,
+            ),
+          );
+        out.push(
+          wrapCentered(
+            withDiffRail(v_flex().w_full().gap(4).children(body).child(footer)),
+            { pt, pb },
+          ),
+        );
+      } else if (seg.kind === "pictures") {
+        const row = h_flex()
           .w_full()
           .flex_wrap()
           .items_end()
-          .gap(8)
+          .gap(10)
           .children(
-            b.pictures.map((item) => {
+            seg.items.map((item) => {
               const p = this.pictures.get(item.path);
               if (!p || p.pending) return div();
               if (p.error) {
@@ -2821,7 +2957,7 @@ export class Panel {
               }
               const width = Math.max(
                 1,
-                Math.round(Math.min(item.width ?? p.width, blockRoom)),
+                Math.round(Math.min(item.width ?? p.width, colRoom)),
               );
               const height = Math.max(
                 1,
@@ -2833,234 +2969,166 @@ export class Panel {
                 .flex_none();
             }),
           );
-
-      if (b.kind === "code") {
-        const joinedPrev = prevVisible && prev.codeGroup === b.codeGroup;
-        const joinedNext = nextVisible && next.codeGroup === b.codeGroup;
-        const show = untab(b.text.slice(0, 2000)).slice(0, 2000) || " ";
-        const spans = tokenizeLine(
-          show,
-          b.lang ? editorLanguage(`x.${b.lang}`) : "",
-        );
-        const lineEl = h_flex()
+        const footer = h_flex()
           .w_full()
-          .min_w(0)
-          .overflow_hidden()
-          .whitespace_nowrap()
-          .font_family(mono)
-          .text_size(12)
-          .text_color(t.foreground)
-          .children(
-            spans.map(([s, k]) => {
-              const text = s.replace(/ /g, "\u00a0");
-              return k
-                ? div().flex_none().text_color(palette[k]).child(text)
-                : div().flex_none().child(text);
-            }),
+          .justify_end()
+          .pt(4)
+          .child(
+            subtleCommentBtn(
+              `md-comment-pic-${i}`,
+              seg.from,
+              seg.to,
+              seg.items.map((p) => p.alt || p.src).join(", "),
+            ),
           );
-        const card = v_flex()
-          .w_full()
-          .flex_1()
-          .justify_center()
-          .px(10)
-          .py(1)
-          .border_l(1)
-          .border_r(1)
-          .border_color(t.border)
-          .bg(picked ? t.selected : t.raised)
-          .when(!picked, (e) => e.hover((s) => s.bg(t.hover)))
-          .when(!joinedPrev, (e) => e.border_t(1).rounded_t(6).pt(6))
-          .when(!joinedNext, (e) => e.border_b(1).rounded_b(6).pb(6))
-          .child(lineEl);
-        const paddedCard =
-          listPad > 0 ? v_flex().w_full().flex_1().pl(listPad).child(card) : card;
-        if (quoteDepth > 0) {
-          const { quoted, joinedPrev: qPrev, joinedNext: qNext } = wrapQuote(
-            paddedCard,
-            joinedPrev ? 0 : 3,
-            joinedNext ? 0 : 3,
-          );
-          pushBlockRow(quoted, {
-            mt: qPrev ? 0 : 3,
-            mb: qNext ? 0 : 3,
-            gutterH: 18,
-            gutterMt: 0,
-            stretch: true,
-          });
-        } else {
-          pushBlockRow(paddedCard, {
-            mt: joinedPrev ? 0 : 4,
-            mb: joinedNext ? 0 : 4,
-            gutterH: 18,
-            gutterMt: 0,
-            stretch: true,
-          });
-        }
-        return;
-      }
-
-      if (b.kind === "table-row") {
-        const joinedPrev = prevVisible && prev.tableGroup === b.tableGroup;
-        const joinedNext = nextVisible && next.tableGroup === b.tableGroup;
-        const shownCells = b.shownCells ?? b.cells;
-        const tableRow = h_flex()
-          .w_full()
-          .items_stretch()
-          .border_l(1)
-          .border_r(1)
-          .border_b(1)
-          .border_color(t.border)
-          .when(!joinedPrev, (e) => e.border_t(1).rounded_t(6))
-          .when(!joinedNext, (e) => e.rounded_b(6))
-          .when(picked, (e) => e.bg(t.selected))
-          .when(!picked && b.header, (e) => e.bg(t.raised))
-          .when(!picked, (e) => e.hover((s) => s.bg(t.hover)))
-          .children(
-            shownCells.map((cell, c) => {
-              const align = b.alignments[c];
-              const cellText = cell.trim();
-              const inner = cellText
-                ? TextView.markdown(
-                    `review-md-${i}-c${c}-${textKey(cellText)}`,
-                    cellText,
-                  )
-                    .selectable(true)
-                    .on_link_click(link)
-                : div().child(" ");
-              return div()
-                .flex_grow(b.weights[c])
-                .flex_basis(0)
-                .min_w(0)
-                .px(8)
-                .py(5)
-                .when(c > 0, (e) => e.border_l(1).border_color(t.border))
-                .when(align === "right", (e) => e.flex().justify_end())
-                .when(align === "center", (e) => e.flex().justify_center())
-                .when(b.header, (e) => e.font_semibold())
-                .child(inner);
-            }),
-          );
-        const content = b.pictures
-          ? v_flex().w_full().gap(4).child(tableRow).child(renderPictures())
-          : tableRow;
-        const paddedContent =
-          listPad > 0 ? v_flex().w_full().pl(listPad).child(content) : content;
-        if (quoteDepth > 0) {
-          const { quoted, joinedPrev: qPrev, joinedNext: qNext } = wrapQuote(
-            paddedContent,
-            joinedPrev ? 0 : 3,
-            joinedNext ? 0 : 3,
-          );
-          pushBlockRow(quoted, { mt: qPrev ? 0 : 3, mb: qNext ? 0 : 3 });
-        } else {
-          pushBlockRow(paddedContent, {
-            mt: joinedPrev ? 0 : 4,
-            mb: joinedNext ? 0 : 4,
-          });
-        }
-        return;
-      }
-
-      const rawShown = b.shown ?? b.text;
-      const text = () => {
-        const shown = this.shownText(b);
-        return TextView.markdown(`review-md-${i}-${shown.key}`, shown.text)
-          .selectable(true)
-          .on_link_click(link);
-      };
-      const slotKey = slot >= 0 ? `${this.open.path}#${slot}` : null;
-      const picture =
-        b.kind === "mermaid" ? this.diagrams.get(b.code, slotKey) : undefined;
-      const body = [];
-      if (b.kind === "frontmatter") {
-        body.push(
-          frontmatterCard(
-            `review-frontmatter-${i}`,
-            b.entries,
-            this.frontmatterOpen,
-            (cx) => {
-              this.frontmatterOpen = !this.frontmatterOpen;
-              cx.notify();
-            },
-            t,
+        out.push(
+          wrapCentered(
+            withDiffRail(v_flex().w_full().gap(4).child(row).child(footer)),
+            { pt, pb },
           ),
         );
-      } else if (picture?.path) {
-        body.push(
-          this.diagramViews.renderCard({
-            id: `panel-diagram-${i}`,
-            key: slotKey,
-            diagram: picture,
-            theme: t,
-            width: blockRoom,
-            expandable: true,
-            title: fileName
-              ? `${fileName} — Diagram ${slot + 1}`
-              : `Diagram ${slot + 1}`,
-          }),
-        );
-      } else if (picture?.pending) {
-        body.push(note("Drawing diagram…"), text());
-      } else if (picture?.error) {
-        body.push(text(), note(`Diagram not drawn: ${picture.error}`));
-      } else if (rawShown.trim()) {
-        body.push(text());
-      }
-      if (b.pictures) body.push(renderPictures());
+      } else if (seg.kind === "md" && seg.text.trim()) {
+        let tv = TextView.markdown(`review-md-${i}-${seg.id}`, seg.text)
+          .selectable(true)
+          .on_link_click(link)
+          .on_selection_change((sel, cx) => this.onMarkdownSelection(seg, sel, cx));
 
-      const bodyInner = v_flex().w_full().gap(4).children(body);
-      const bodyEl = b.listIndent
-        ? h_flex()
-            .w_full()
-            .items_start()
-            .when(listPad > 0, (e) => e.pl(listPad))
-            .child(
+        // Highlight existing comments overlapping this segment.
+        for (const c of fileComments) {
+          if (c.removed || c.to < seg.from || c.from > seg.to) continue;
+          const quoteHint = Array.isArray(c.quote) ? c.quote.join("\n") : null;
+          const range = segmentLinesToOffset(seg, c.from, c.to, quoteHint);
+          if (!range) continue;
+          const resolved = stateOf(c) === "resolved";
+          tv = tv.highlight_range(
+            range.start,
+            range.end,
+            resolved ? t.hover : t.selected,
+          );
+        }
+
+        // Highlight active comment draft range inside this segment.
+        if (
+          this.pick &&
+          !this.editing &&
+          !this.replying &&
+          this.pick.to >= seg.from &&
+          this.pick.from <= seg.to
+        ) {
+          const quoteHint = Array.isArray(this.pick.quote)
+            ? this.pick.quote.join("\n")
+            : null;
+          const range = segmentLinesToOffset(
+            seg,
+            this.pick.from,
+            this.pick.to,
+            quoteHint,
+          );
+          if (range) {
+            tv = tv.highlight_range(range.start, range.end, t.selected);
+          }
+        }
+
+        const showPopover =
+          this.mdSelection?.segId === seg.id &&
+          Boolean(this.mdSelection.localPosition) &&
+          !this.pick &&
+          !this.editing &&
+          !this.replying;
+        const stopMouse = (_e, cx) => cx.stop_propagation();
+        const popoverEl = showPopover
+          ? (() => {
+              const loc = this.mdSelection.localPosition;
+              const pillW = 148;
+              const maxW = Math.max(pillW, loc.width || colRoom);
+              const left = Math.max(
+                0,
+                Math.min(maxW - pillW, Math.round(loc.x - pillW / 2)),
+              );
+              const top = loc.top >= 40 ? loc.top - 38 : loc.bottom + 8;
+              return h_flex()
+                .id("md-sel-popover")
+                .absolute()
+                .left(left)
+                .top(top)
+                .h(30)
+                .px(4)
+                .gap(4)
+                .items_center()
+                .rounded(8)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.popover ?? t.chrome ?? t.raised)
+                .shadow_md()
+                .on_mouse_down("left", stopMouse)
+                .child(
+                  div()
+                    .id("md-pop-comment")
+                    .h(22)
+                    .px(9)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded(5)
+                    .cursor_pointer()
+                    .bg(t.solid)
+                    .text_size(11.5)
+                    .font_medium()
+                    .text_color(t.solid_foreground)
+                    .on_mouse_down("left", stopMouse)
+                    .on_click((_e, cx) => this.startSelectionComment(cx))
+                    .child("Comment"),
+                )
+                .child(
+                  div()
+                    .id("md-pop-copy")
+                    .h(22)
+                    .px(8)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded(5)
+                    .cursor_pointer()
+                    .text_size(11.5)
+                    .text_color(this.copied ? t.ansi2 : t.muted)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_mouse_down("left", stopMouse)
+                    .on_click((_e, cx) =>
+                      this.copyQuote([this.mdSelection.text], cx),
+                    )
+                    .child(this.copied ? "Copied" : "Copy"),
+                );
+            })()
+          : null;
+
+        out.push(
+          wrapCentered(
+            withDiffRail(
               div()
-                .w(b.listIndent)
-                .flex_none()
-                .text_color(t.muted)
-                .child(b.listMarker || " "),
-            )
-            .child(bodyInner.flex_1().min_w(0))
-        : listPad > 0
-          ? bodyInner.pl(listPad)
-          : bodyInner;
-      const joinedParaPrev =
-        Boolean(b.paraGroup) && prevVisible && prev.paraGroup === b.paraGroup;
-      const joinedParaNext =
-        Boolean(b.paraGroup) && nextVisible && next.paraGroup === b.paraGroup;
-      const padTop = joinedParaPrev ? 1 : 3;
-      const padBottom = joinedParaNext ? 1 : 3;
-      if (quoteDepth > 0) {
-        const { quoted, joinedPrev: qPrev, joinedNext: qNext } = wrapQuote(
-          bodyEl,
-          padTop,
-          padBottom,
+                .w_full()
+                .relative()
+                .text_size(14)
+                .child(tv)
+                .when(Boolean(popoverEl), (el) => el.child(popoverEl)),
+            ),
+            { pt, pb },
+          ),
         );
-        pushBlockRow(quoted, {
-          mt: qPrev ? 0 : 3,
-          mb: qNext ? 0 : 3,
-          highlightRow: true,
-        });
-      } else {
-        pushBlockRow(bodyEl, { pt: padTop, pb: padBottom, highlightRow: true });
+      }
+
+      if (this.revealBlock === i) {
+        this.scroll.scroll_to_item(out.length - 1);
+        this.revealBlock = null;
+      }
+      for (const c of under.get(i) ?? []) {
+        pushComment(c);
       }
     });
-    if (blocks.some((b) => b.from - 1 >= end)) {
-      const lastLine = Math.min(this.rows.length, end + PAGE);
-      out.push(
-        pager(
-          "page-down",
-          `↓ Lines ${end + 1} to ${lastLine} of ${this.rows.length}`,
-          end,
-        ),
-      );
-    }
+
     this.reveal = null;
     this.revealBlock = null;
     return out;
   }
-
   code(t, comments, mono, boxWidth, cx) {
     const mine = comments.filter((c) => c.path === this.open.path);
     const under = new Map();
@@ -3231,7 +3299,8 @@ export class Panel {
               .child(row.kind === " " ? "" : row.kind),
           );
         if (!colored) {
-          r.child(div().flex_1().min_w(0).child(row.show));
+          const shown = row.show.replace(/^ +| (?= )/g, (m) => " ".repeat(m.length));
+          r.child(div().flex_1().min_w(0).child(shown));
         } else if (wrapped.length === 1) {
           r.child(h_flex().flex_1().min_w(0).children(wrapped[0].map(spanEl)));
         } else {
@@ -3732,6 +3801,26 @@ export class Panel {
             .child(this.copied ? "Copied" : "Copy"),
         ),
       )
+      .when(openMd && !this.notice, (e) =>
+        e.child(
+          div()
+            .id("md-reader")
+            .h(26)
+            .px(8)
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(7)
+            .border_1()
+            .border_color(t.border)
+            .text_size(11.5)
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => this.openReader())
+            .child("⤢ Reader"),
+        ),
+      )
       .when(openChangesMd, (e) =>
         e.child(
           h_flex()
@@ -3781,8 +3870,11 @@ export class Panel {
             .border_1()
             .border_color(t.border)
             .child(
-              pill("file-comment", "Comment", this.fileMode === "comment", (cx) =>
-                this.setFileMode("comment", cx),
+              pill(
+                "file-comment",
+                openMd ? "Preview" : "Comment",
+                this.fileMode === "comment",
+                (cx) => this.setFileMode("comment", cx),
               ),
             )
             .child(
@@ -3849,6 +3941,7 @@ export class Panel {
         if (key === "escape") {
           this.typingCommit = false;
           this.confirmDeleteAll = null;
+          this.mdSelection = null;
           this.focus(this.handle);
           cx.stop_propagation();
           cx.notify();
@@ -3968,7 +4061,9 @@ export class Panel {
                       .text_size(12)
                       .text_color(t.dim)
                       .child(
-                        "No comments on this file. Switch to Comment to select lines or blocks and add one.",
+                        openMd
+                          ? "No comments on this file. Highlight any text in Preview to add one."
+                          : "No comments on this file. Switch to Comment to select lines and add one.",
                       ),
                   ),
                 ),
@@ -4008,6 +4103,117 @@ export class Panel {
             )
             .when(this.ready, (e) =>
               e.child(Scrollbar.vertical("review-code").absolute().inset_0()),
+            ),
+        );
+      })
+      .when(Boolean(this.blocks && !this.mdSelection && !writing && !showSubmit), (e) =>
+        e.child(
+          h_flex()
+            .flex_none()
+            .px(12)
+            .py(5)
+            .gap(8)
+            .items_center()
+            .border_t(1)
+            .border_color(t.border)
+            .bg(t.surface)
+            .text_size(11)
+            .text_color(t.dim)
+            .child("Highlight any text to comment"),
+        ),
+      )
+      .when(Boolean(this.blocks && this.mdSelection && !this.mdSelection.localPosition && !writing), (e) => {
+        const sel = this.mdSelection;
+        const rangeLabel =
+          sel.from === sel.to ? `L${sel.from}` : `L${sel.from}–${sel.to}`;
+        const snippet = sel.text.replace(/\s+/g, " ").trim();
+        return e.child(
+          h_flex()
+            .flex_none()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .border_t(1)
+            .border_color(t.border)
+            .bg(t.surface)
+            .child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(2)
+                .rounded(4)
+                .bg(t.raised)
+                .text_size(11)
+                .text_color(t.muted)
+                .child(rangeLabel),
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12)
+                .text_color(t.muted)
+                .child(`“${snippet}”`),
+            )
+            .child(
+              div()
+                .id("md-sel-copy")
+                .h(26)
+                .px(9)
+                .flex_none()
+                .flex()
+                .items_center()
+                .rounded(6)
+                .border_1()
+                .border_color(t.border)
+                .cursor_pointer()
+                .text_size(11.5)
+                .text_color(this.copied ? t.ansi2 : t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.copyQuote([sel.text], cx))
+                .child(this.copied ? "Copied" : "Copy"),
+            )
+            .child(
+              div()
+                .id("md-sel-comment")
+                .h(26)
+                .px(10)
+                .flex_none()
+                .flex()
+                .items_center()
+                .rounded(6)
+                .cursor_pointer()
+                .bg(t.solid)
+                .text_size(11.5)
+                .font_medium()
+                .text_color(t.solid_foreground)
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.startSelectionComment(cx))
+                .child("Comment"),
+            )
+            .child(
+              div()
+                .id("md-sel-clear")
+                .h(24)
+                .w(24)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .cursor_pointer()
+                .text_size(12)
+                .text_color(t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  this.mdSelection = null;
+                  cx.notify();
+                })
+                .child("×"),
             ),
         );
       })
