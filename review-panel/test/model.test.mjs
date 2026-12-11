@@ -2400,3 +2400,33 @@ test("parseDiffChangedLines distinguishes pure additions from modified lines", (
   assert.deepEqual([...added], [3, 4]);
   assert.deepEqual([...modified], [10, 11, 12]);
 });
+
+test("markdownPreviewSegments propagates reference link definitions across split segments", () => {
+  const md = [
+    "See [HTTP/1.1 Upgrade][upgrade], and [RFC][rfc].",
+    "",
+    "```mermaid",
+    "graph TD;",
+    "  A-->B;",
+    "```",
+    "",
+    "Bottom section.",
+    "",
+    "[upgrade]: https://datatracker.ietf.org/doc/html/rfc9110#name-upgrade",
+    "[rfc]:",
+    "  https://datatracker.ietf.org/doc/html/rfc9110",
+  ].join("\n");
+
+  const segs = markdownPreviewSegments(md, null);
+  assert.equal(segs[0].kind, "md");
+  assert.match(segs[0].text, /\[upgrade\]: https:\/\/datatracker\.ietf\.org/);
+  assert.match(segs[0].text, /\[rfc\]:\n  https:\/\/datatracker\.ietf\.org/);
+  // Source line mapping still stays anchored to the original body length
+  assert.equal(segs[0].from, 1);
+  assert.equal(segs[0].to, 1);
+  const hl = segmentLinesToOffset(segs[0], 1, 1);
+  assert.equal(
+    segs[0].text.slice(hl.start, hl.end),
+    "See [HTTP/1.1 Upgrade][upgrade], and [RFC][rfc].",
+  );
+});

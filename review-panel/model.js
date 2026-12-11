@@ -2294,6 +2294,54 @@ export function splitMarkdown(text, where) {
   return out;
 }
 
+const LINK_REF_DEF_RE = /^ {0,3}\[([^\]]+)\]:[ \t]*(.*)$/;
+
+function normalizeRefLabel(label) {
+  return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+// Collects top-level CommonMark link reference definitions (`[label]: url`)
+// outside code blocks so split markdown segments (e.g. around Mermaid diagrams,
+// pictures, or inline comments) still resolve `[text][label]` links cleanly.
+function collectLinkRefDefs(lines, startLine = 0) {
+  const step = createFenceScanner();
+  const defs = new Map(); // normalized label -> raw definition string
+  for (let i = startLine; i < lines.length; i++) {
+    const line = lines[i];
+    const r = step(line);
+    if (r.kind === "inside" || r.kind === "open" || r.kind === "close" || r.code) {
+      continue;
+    }
+    const m = LINK_REF_DEF_RE.exec(line);
+    if (!m) continue;
+    const label = normalizeRefLabel(m[1]);
+    if (!label || label.startsWith("^") || defs.has(label)) continue;
+    const rest = m[2].trim();
+    const raw = [line];
+    if (!rest) {
+      // Destination on the next non-blank line.
+      if (i + 1 < lines.length && lines[i + 1].trim()) {
+        raw.push(lines[i + 1]);
+        i += 1;
+        step(lines[i]);
+      } else {
+        continue;
+      }
+    }
+    // Optional title on the following line (`"..."`, `'...'`, or `(...)`).
+    if (
+      i + 1 < lines.length &&
+      /^ {0,3}(?:"[^"]*"|'[^']*'|\([^)]*\))[ \t]*$/.test(lines[i + 1])
+    ) {
+      raw.push(lines[i + 1]);
+      i += 1;
+      step(lines[i]);
+    }
+    defs.set(label, raw.join("\n"));
+  }
+  return defs;
+}
+
 // Splits a markdown file into continuous, comment-aware segments for the
 // unified Markdown preview (`panel.js`). Unlike `markdownBlocks()` +
 // `wrapParagraphBlock()`, prose/headings/lists/code/tables remain whole
@@ -2341,6 +2389,7 @@ export function markdownPreviewSegments(text, where, splitAfterLines = null) {
         from: mdNums[0],
         to: mdNums[mdNums.length - 1],
         text: chunk,
+        bodyLength: chunk.length,
         lineNumbers: mdNums.slice(),
         lineStarts,
         id: textKey(chunk),
@@ -2467,6 +2516,28 @@ export function markdownPreviewSegments(text, where, splitAfterLines = null) {
   }
   settle();
   flush();
+
+  // Propagate document-wide reference link definitions to every split `md`
+  // segment that contains `[` so `[HTTP/1.1 Upgrade][upgrade]` links still
+  // resolve when a document is split by diagrams, images, comments, or diffs.
+  const mdSegments = out.filter((s) => s.kind === "md");
+  if (mdSegments.length > 1) {
+    const allDefs = collectLinkRefDefs(lines, startLine);
+    if (allDefs.size > 0) {
+      for (const seg of mdSegments) {
+        if (!seg.text.includes("[")) continue;
+        const localDefs = collectLinkRefDefs(seg.text.split("\n"), 0);
+        const missing = [];
+        for (const [label, defText] of allDefs) {
+          if (!localDefs.has(label)) missing.push(defText);
+        }
+        if (missing.length) {
+          seg.text = `${seg.text}\n\n${missing.join("\n")}`;
+          seg.id = textKey(seg.text);
+        }
+      }
+    }
+  }
   return out;
 }
 
@@ -2478,7 +2549,7 @@ export function segmentOffsetToLines(seg, start, end) {
   }
   const starts = seg.lineStarts;
   const nums = seg.lineNumbers;
-  const maxOff = seg.text.length;
+  const maxOff = seg.bodyLength ?? seg.text.length;
   const s = Math.max(0, Math.min(maxOff, Number(start) || 0));
   const e = Math.max(s, Math.min(maxOff, Number(end) || s));
   const lineAt = (off) => {
@@ -2513,10 +2584,11 @@ export function segmentLinesToOffset(seg, from, to, quote = null) {
   }
   if (firstIdx < 0) return null;
   const blockStart = starts[firstIdx];
+  const bodyEnd = seg.bodyLength ?? seg.text.length;
   const blockEnd =
     lastIdx + 1 < starts.length
       ? Math.max(blockStart, starts[lastIdx + 1] - 1)
-      : seg.text.length;
+      : bodyEnd;
   if (quote && typeof quote === "string") {
     const q = quote.trim();
     if (q) {
