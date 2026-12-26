@@ -81,6 +81,9 @@ import {
   segmentOffsetToLines,
   segmentLinesToOffset,
   parseDiffChangedLines,
+  parseUntrackedCounts,
+  parseCommitLog,
+  parseCommitFiles,
   wrapParagraphBlock,
   bareFences,
   blockFor,
@@ -109,7 +112,24 @@ const CODE_CHAR_WIDTH = 7; // logical px per monospace char at 11px text_size
 const CODE_GUTTER_WIDTH = 72; // line number + diff sign + right padding (px)
 const AUTOSAVE_MS = 800; // debounce after typing in Edit mode
 const CHANGED = 1000;
+const UNTRACKED_COUNT_CAP = 200;
+const COMMIT_PAGE = 25;
 const PER_FOLDER = 500;
+
+const COUNT_UNTRACKED = [
+  'for f in "$@"; do',
+  '  p="./$f"',
+  '  [ -f "$p" ] || continue',
+  '  sz=$(wc -c < "$p" 2>/dev/null || echo 0)',
+  '  if [ "$sz" -gt 2097152 ]; then printf "%s\\t%s\\0" "-" "$f"; continue; fi',
+  '  if [ "$(head -c 8192 "$p" | tr -cd "\\000" | wc -c)" -gt 0 ]; then',
+  '    printf "%s\\t%s\\0" "-" "$f"',
+  '  else',
+  '    n=$(awk "END{print NR+0}" "$p" 2>/dev/null || echo 0)',
+  '    printf "%s\\t%s\\0" "$n" "$f"',
+  '  fi',
+  'done',
+].join("\n");
 const TOTAL = 5000;
 const STALE = 10000; // ms before re-reading displayed state
 const SEND_TIMEOUT = 120000; // `hc send` waits up to a minute for partial input
@@ -309,6 +329,13 @@ export class Panel {
     this.repo = false;
     this.tab = "";
     this.files = [];
+    this.commits = [];
+    this.commitLimit = COMMIT_PAGE;
+    this.hasMoreCommits = false;
+    this.workingOpen = true;
+    this.selectedCommit = null;
+    this.commitSeq = 0;
+    this.copiedHash = false;
     this.entries = new Map();
     this.folders = new Set();
     this.pending = new Set();
@@ -789,6 +816,13 @@ export class Panel {
     if (moved) {
       this.stopWatch();
       this.files = [];
+      this.commits = [];
+      this.commitLimit = COMMIT_PAGE;
+      this.hasMoreCommits = false;
+      this.workingOpen = true;
+      this.selectedCommit = null;
+      this.commitSeq += 1;
+      this.copiedHash = false;
       this.limited = false;
       this.hasHead = false;
       this.entries = new Map();
@@ -911,6 +945,7 @@ export class Panel {
       }
     }
     const files = [];
+    const untracked = [];
     const found = status.stdout.split("\0").filter(Boolean);
     for (const item of found.slice(0, CHANGED)) {
       const xy = item.slice(0, 2);
@@ -924,12 +959,177 @@ export class Panel {
           : fresh || xy.includes("A")
             ? "A"
             : "M";
+      if (fresh && untracked.length < UNTRACKED_COUNT_CAP) untracked.push(path);
       files.push({ path, status: s, fresh, ...(stats[path] ?? { add: 0, del: 0 }) });
     }
+
+    const untrackedTask = untracked.length
+      ? exec("sh", ["-c", COUNT_UNTRACKED, "count", ...untracked], {
+          cwd: root,
+          on,
+        }).catch(() => null)
+      : Promise.resolve(null);
+    const logTask =
+      head.code === 0
+        ? git([
+            "log",
+            "-n",
+            String(this.commitLimit + 1),
+            "-z",
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D",
+          ]).catch(() => null)
+        : Promise.resolve(null);
+
+    const [untrackedRes, logRes] = await Promise.all([untrackedTask, logTask]);
+    if (untrackedRes && untrackedRes.code === 0) {
+      const counts = parseUntrackedCounts(untrackedRes.stdout);
+      for (const f of files) {
+        if (!f.fresh) continue;
+        const c = counts.get(f.path);
+        if (c) {
+          f.add = c.add;
+          f.del = 0;
+          f.binary = c.binary;
+        }
+      }
+    }
+
+    let commits = [];
+    let hasMoreCommits = false;
+    if (logRes && logRes.code === 0) {
+      const parsed = parseCommitLog(logRes.stdout);
+      hasMoreCommits = parsed.length > this.commitLimit;
+      commits = hasMoreCommits ? parsed.slice(0, this.commitLimit) : parsed;
+    }
+
     if (!this.current(context) || root !== this.root) return;
     this.hasHead = head.code === 0;
     this.files = files;
+    this.commits = commits;
+    this.hasMoreCommits = hasMoreCommits;
     this.limited = found.length > CHANGED;
+  }
+
+  openCommit(commit, cx) {
+    if (!commit || !this.root) return;
+    if (this.open) this.shut();
+    const seq = ++this.commitSeq;
+    const root = this.root;
+    const on = this.on;
+    const context = this.context;
+    this.copiedHash = false;
+    this.selectedCommit = {
+      ...commit,
+      body: "",
+      files: [],
+      loading: true,
+      error: null,
+    };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        const [nsRes, numRes, bodyRes] = await Promise.all([
+          git([
+            "diff-tree",
+            "--no-commit-id",
+            "--root",
+            "-m",
+            "--first-parent",
+            "-r",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            commit.hash,
+          ]),
+          git([
+            "diff-tree",
+            "--no-commit-id",
+            "--root",
+            "-m",
+            "--first-parent",
+            "-r",
+            "--no-renames",
+            "--numstat",
+            "-z",
+            commit.hash,
+          ]),
+          git(["show", "-s", "--format=%b", commit.hash]),
+        ]);
+        if (
+          !this.current(context) ||
+          this.commitSeq !== seq ||
+          this.selectedCommit?.hash !== commit.hash
+        ) {
+          return;
+        }
+        if (nsRes.code !== 0) throw new Error(nsRes.stderr || "git diff-tree failed");
+        if (numRes.code !== 0) throw new Error(numRes.stderr || "git numstat failed");
+        this.selectedCommit = {
+          ...this.selectedCommit,
+          body: (bodyRes.code === 0 ? bodyRes.stdout : "").trim(),
+          files: parseCommitFiles(nsRes.stdout, numRes.stdout),
+          loading: false,
+          error: null,
+        };
+      } catch (e) {
+        if (
+          this.current(context) &&
+          this.commitSeq === seq &&
+          this.selectedCommit?.hash === commit.hash
+        ) {
+          this.selectedCommit = {
+            ...this.selectedCommit,
+            loading: false,
+            error: `Cannot load commit: ${String(e?.message ?? e)}`,
+          };
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  closeCommit(cx) {
+    if (this.open) this.shut();
+    this.selectedCommit = null;
+    this.commitSeq += 1;
+    this.copiedHash = false;
+    cx.notify();
+  }
+
+  loadMoreCommits(cx) {
+    this.commitLimit += COMMIT_PAGE;
+    this.refresh(cx);
+    cx.notify();
+  }
+
+  copyCommitHash(hash, cx) {
+    if (!hash) return;
+    try {
+      cx.write_to_clipboard(hash);
+      this.copiedHash = true;
+      cx.notify();
+    } catch {
+      // Clipboard unavailable.
+    }
+  }
+
+  openCommitFile(file, cx) {
+    if (!file || !this.selectedCommit) return;
+    this.shut();
+    this.history = [];
+    this.open = {
+      path: file.path,
+      view: "changes",
+      commit: this.selectedCommit.hash,
+      commitShort: this.selectedCommit.short,
+      status: file.status,
+      binary: Boolean(file.binary),
+    };
+    this.start = 0;
+    this.jump = "top";
+    this.fetch(cx);
+    cx.notify();
   }
 
   async loadFolder(path, context) {
@@ -991,6 +1191,7 @@ export class Panel {
 
   setMode(mode, cx) {
     if (this.open) this.shut();
+    if (mode !== "changes") this.selectedCommit = null;
     this.history = [];
     this.confirmDeleteAll = null;
     this.mode = mode;
@@ -1435,9 +1636,18 @@ export class Panel {
   }
 
   goBack(cx) {
+    if (!this.open && this.selectedCommit) {
+      this.closeCommit(cx);
+      return;
+    }
     const prev = this.history.pop();
     if (!prev) {
-      this.closeFile();
+      if (this.open?.commit) {
+        this.shut();
+        this.history = [];
+      } else {
+        this.closeFile();
+      }
       cx.notify();
       return;
     }
@@ -1615,16 +1825,84 @@ export class Panel {
     const seq = this.loadSeq;
     if (!open || !root) return;
     const change =
-      open.view === "changes"
+      open.view === "changes" && !open.commit
         ? this.files.find((f) => f.path === open.path)
         : null;
     const drawn =
       isMarkdown(open.path) &&
-      (open.view === "changes" ? !this.raw : this.fileMode === "comment");
+      (open.view === "changes"
+        ? !this.raw && open.status !== "D"
+        : this.fileMode === "comment");
     let rows = [];
     let notice = null;
     let blocks = null;
-    if (!drawn && change && !change.fresh && (this.hasHead || change.status !== "A")) {
+    if (open.commit && !drawn) {
+      const args = [
+        ...READ,
+        "show",
+        "-m",
+        "--first-parent",
+        "--format=",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        open.commit,
+        "--",
+        open.path,
+      ];
+      const r = await exec("git", args, { cwd: root, on });
+      if (r.code !== 0) throw new Error(r.stderr);
+      const all = r.stdout.replace(/\n$/, "").split("\n");
+      const first = all.findIndex((l) => l.startsWith("@@"));
+      if (first < 0) {
+        notice = open.binary ? "Binary file changed" : "No text diff available";
+      } else {
+        rows = diffRows(all.slice(first));
+      }
+    } else if (open.commit && drawn) {
+      const showFile = await exec(
+        "git",
+        [...READ, "show", `${open.commit}:${open.path}`],
+        { cwd: root, on },
+      );
+      if (showFile.code !== 0) {
+        notice = "Cannot show this file at this commit";
+      } else if (showFile.stdout.includes("\0")) {
+        notice = "Binary file";
+      } else {
+        const text = showFile.stdout;
+        rows = fileRows(text);
+        const dir = fullFilePath(root, open.path).replace(/\/[^/]*$/, "");
+        blocks = markdownPreviewSegments(
+          text,
+          on ? null : (src) => pictureFile(src, dir),
+        );
+        const dr = await exec(
+          "git",
+          [
+            ...READ,
+            "show",
+            "-m",
+            "--first-parent",
+            "--format=",
+            "--unified=0",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            open.commit,
+            "--",
+            open.path,
+          ],
+          { cwd: root, on },
+        ).catch(() => null);
+        this.diffChanged =
+          dr && dr.code === 0 ? parseDiffChangedLines(dr.stdout) : null;
+        if (this.current(context) && this.open === open && this.loadSeq === seq) {
+          this.mdSource = text;
+          this.previewCacheKey = null;
+        }
+      }
+    } else if (!drawn && change && !change.fresh && (this.hasHead || change.status !== "A")) {
       const args = [
         ...READ,
         "diff",
@@ -2135,60 +2413,369 @@ export class Panel {
 
   // ---------------------------------------------------------------- drawing
 
-  changeRows(t, badge) {
-    return this.files.map((f) => {
-      const parts = f.path.split("/");
-      const name = parts.pop();
-      const statusColor =
-        f.status === "A"
-          ? t.ansi2
-          : f.status === "D" || f.status === "U"
-            ? t.ansi1
-            : t.blocked;
-      return h_flex()
-        .id(`change-${f.path}`)
-        .h(28)
+  renderFileChangeRow(f, t, badge, { idPrefix, active, onClick }) {
+    const parts = f.path.split("/");
+    const name = parts.pop();
+    const statusColor =
+      f.status === "A"
+        ? t.ansi2
+        : f.status === "D" || f.status === "U"
+          ? t.ansi1
+          : t.blocked;
+    return h_flex()
+      .id(`${idPrefix}-${f.path}`)
+      .h(28)
+      .flex_none()
+      .px(8)
+      .gap(8)
+      .items_center()
+      .rounded(7)
+      .cursor_pointer()
+      .when(active, (e) => e.bg(t.selected))
+      .hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => onClick(cx))
+      .child(
+        div()
+          .w(14)
+          .flex_none()
+          .text_size(11)
+          .text_color(statusColor)
+          .child(f.status),
+      )
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .child(
+            div()
+              .text_color(t.dim)
+              .truncate()
+              .child(parts.length ? parts.join("/") + "/" : ""),
+          )
+          .child(div().max_w(260).min_w(0).truncate().child(name)),
+      )
+      .when(f.add > 0, (e) =>
+        e.child(
+          div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`),
+        ),
+      )
+      .when(f.del > 0, (e) =>
+        e.child(
+          div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`),
+        ),
+      )
+      .when(Boolean(badge?.has(f.path)), (e) => e.child(badge.draw(f.path)));
+  }
+
+  changeRows(t, badge, mono) {
+    if (this.selectedCommit) {
+      const c = this.selectedCommit;
+      const out = [];
+      const bodyLines = c.body ? c.body.split("\n") : [];
+      out.push(
+        v_flex()
+          .id(`commit-card-${c.short}`)
+          .flex_none()
+          .mx(4)
+          .mt(4)
+          .mb(8)
+          .p(10)
+          .gap(6)
+          .rounded(8)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.surface)
+          .child(
+            div()
+              .w_full()
+              .font_semibold()
+              .text_size(12.5)
+              .text_color(t.foreground)
+              .child(c.subject || "(no subject)"),
+          )
+          .when(bodyLines.length > 0, (e) =>
+            e.child(
+              v_flex()
+                .w_full()
+                .gap(2)
+                .text_size(11.5)
+                .text_color(t.muted)
+                .children(
+                  bodyLines.slice(0, 12).map((line) => div().w_full().child(line || " ")),
+                ),
+            ),
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(8)
+              .items_center()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .child(`${c.author}${c.when ? ` · ${c.when}` : ""}`),
+              )
+              .child(
+                div()
+                  .id("commit-copy-hash")
+                  .px(6)
+                  .py(1)
+                  .flex_none()
+                  .rounded(4)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .font_family(mono)
+                  .text_size(10.5)
+                  .cursor_pointer()
+                  .text_color(this.copiedHash ? t.ansi2 : t.muted)
+                  .hover((s) => s.text_color(t.foreground))
+                  .on_click((_e, cx) => this.copyCommitHash(c.hash, cx))
+                  .child(this.copiedHash ? "Copied" : c.short),
+              ),
+          ),
+      );
+      if (c.loading) {
+        out.push(
+          div()
+            .flex_none()
+            .px(10)
+            .py(8)
+            .text_size(12)
+            .text_color(t.dim)
+            .child("Loading commit…"),
+        );
+      } else if (c.error) {
+        out.push(
+          div()
+            .flex_none()
+            .px(10)
+            .py(8)
+            .text_size(12)
+            .text_color(t.ansi1)
+            .child(c.error),
+        );
+      } else if (!c.files.length) {
+        out.push(
+          div()
+            .flex_none()
+            .px(10)
+            .py(8)
+            .text_size(12)
+            .text_color(t.dim)
+            .child("No file changes in this commit"),
+        );
+      } else {
+        for (const f of c.files) {
+          out.push(
+            this.renderFileChangeRow(f, t, null, {
+              idPrefix: `commit-file-${c.short}`,
+              active:
+                this.open?.commit === c.hash && this.open?.path === f.path,
+              onClick: (cx) => this.openCommitFile(f, cx),
+            }),
+          );
+        }
+      }
+      return out;
+    }
+
+    const out = [];
+    if (!this.repo) return out;
+    if (this.loading && !this.files.length && !this.commits.length) return out;
+
+    const workAdd = this.files.reduce((n, f) => n + f.add, 0);
+    const workDel = this.files.reduce((n, f) => n + f.del, 0);
+
+    // Section 1: Working tree changes
+    out.push(
+      h_flex()
+        .id("changes-working-toggle")
+        .h(26)
         .flex_none()
         .px(8)
-        .gap(8)
+        .mt(2)
+        .gap(6)
         .items_center()
-        .rounded(7)
+        .rounded(6)
         .cursor_pointer()
-        .when(this.open?.path === f.path, (e) => e.bg(t.selected))
         .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.toggleFile(f.path, "changes", cx))
+        .on_click((_e, cx) => {
+          this.workingOpen = !this.workingOpen;
+          cx.notify();
+        })
         .child(
           div()
-            .w(14)
+            .w(12)
             .flex_none()
-            .text_size(11)
-            .text_color(statusColor)
-            .child(f.status),
+            .text_size(10.5)
+            .text_color(t.dim)
+            .child(this.workingOpen ? "▾" : "▸"),
         )
         .child(
-          h_flex()
+          div()
+            .flex_none()
+            .font_medium()
+            .text_size(11)
+            .text_color(t.muted)
+            .child("Working changes"),
+        )
+        .child(
+          div()
             .flex_1()
             .min_w(0)
+            .text_size(11)
+            .text_color(t.dim)
+            .child(this.files.length ? `${this.files.length}` : "clean"),
+        )
+        .when(workAdd > 0, (e) =>
+          e.child(
+            div().flex_none().text_size(11).text_color(t.ansi2).child(`+${workAdd}`),
+          ),
+        )
+        .when(workDel > 0, (e) =>
+          e.child(
+            div().flex_none().text_size(11).text_color(t.ansi1).child(`−${workDel}`),
+          ),
+        ),
+    );
+
+    if (this.workingOpen) {
+      if (!this.files.length) {
+        out.push(
+          div()
+            .flex_none()
+            .px(26)
+            .py(5)
+            .text_size(11.5)
+            .text_color(t.dim)
+            .child("No uncommitted changes"),
+        );
+      } else {
+        for (const f of this.files) {
+          out.push(
+            this.renderFileChangeRow(f, t, badge, {
+              idPrefix: "change",
+              active: !this.open?.commit && this.open?.path === f.path,
+              onClick: (cx) => this.toggleFile(f.path, "changes", cx),
+            }),
+          );
+        }
+      }
+    }
+
+    // Section 2: Recent commits
+    if (this.commits.length > 0) {
+      out.push(
+        h_flex()
+          .h(26)
+          .flex_none()
+          .px(8)
+          .mt(10)
+          .gap(6)
+          .items_center()
+          .border_t(1)
+          .border_color(t.border)
+          .pt(6)
+          .child(
+            div()
+              .flex_1()
+              .font_medium()
+              .text_size(11)
+              .text_color(t.muted)
+              .child("Recent commits"),
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(`${this.commits.length}${this.hasMoreCommits ? "+" : ""}`),
+          ),
+      );
+      for (const c of this.commits) {
+        out.push(
+          h_flex()
+            .id(`commit-${c.hash}`)
+            .h(28)
+            .flex_none()
+            .px(8)
+            .gap(8)
+            .items_center()
+            .rounded(7)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.openCommit(c, cx))
             .child(
               div()
-                .text_color(t.dim)
-                .truncate()
-                .child(parts.length ? parts.join("/") + "/" : ""),
+                .flex_none()
+                .font_family(mono)
+                .text_size(11)
+                .text_color(c.isHead ? t.accent : t.dim)
+                .child(c.short),
             )
-            .child(div().max_w(260).min_w(0).truncate().child(name)),
-        )
-        .when(f.add > 0, (e) =>
-          e.child(
-            div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`),
-          ),
-        )
-        .when(f.del > 0, (e) =>
-          e.child(
-            div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`),
-          ),
-        )
-        .when(badge.has(f.path), (e) => e.child(badge.draw(f.path)));
-    });
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12)
+                .text_color(t.foreground)
+                .child(c.subject || "(no subject)"),
+            )
+            .when(Boolean(c.label), (e) =>
+              e.child(
+                div()
+                  .flex_none()
+                  .max_w(84)
+                  .truncate()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .text_size(10)
+                  .text_color(c.isHead ? t.accent : t.muted)
+                  .child(c.label),
+              ),
+            )
+            .child(
+              div()
+                .flex_none()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child(c.shortWhen),
+            ),
+        );
+      }
+      if (this.hasMoreCommits) {
+        out.push(
+          div()
+            .id("commits-load-more")
+            .h(28)
+            .flex_none()
+            .px(8)
+            .mt(2)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(7)
+            .cursor_pointer()
+            .text_size(11.5)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.loadMoreCommits(cx))
+            .child("Show more commits"),
+        );
+      }
+    }
+
+    return out;
   }
 
   treeRows(prefix, depth, out, t, badge, marks) {
@@ -3552,7 +4139,7 @@ export class Panel {
     const marks = new Map(this.files.map((f) => [f.path, f.status]));
     const listRows =
       this.mode === "changes"
-        ? this.changeRows(t, badge)
+        ? this.changeRows(t, badge, mono)
         : this.mode === "files"
           ? this.treeRows("", 0, [], t, badge, marks)
           : this.commentRows(t, comments);
@@ -3601,7 +4188,8 @@ export class Panel {
     const openMd = Boolean(this.open) && isMarkdown(this.open.path);
     const openFiles =
       Boolean(this.open) && this.open.view === "files" && !this.notice;
-    const openChangesMd = openMd && this.open.view === "changes";
+    const openChangesMd =
+      openMd && this.open.view === "changes" && this.open.status !== "D";
     const inEditor = openFiles && this.fileMode === "edit";
     const inFileComments = openFiles && this.fileMode === "comments";
     const canFormatMd =
@@ -3631,22 +4219,30 @@ export class Panel {
                 ? "Saved"
                 : "";
 
-    const title = externalBar
-      ? this.mode === "files"
-        ? "Files"
-        : this.mode === "changes"
-          ? "Changes"
-          : "Comments"
-      : "Review";
+    const inCommit = this.mode === "changes" && Boolean(this.selectedCommit);
+    const title = inCommit && !this.open
+      ? this.selectedCommit.short
+      : externalBar
+        ? this.mode === "files"
+          ? "Files"
+          : this.mode === "changes"
+            ? "Changes"
+            : "Comments"
+        : "Review";
     const subtitle = this.open
-      ? this.open.path
-      : this.mode === "files"
-        ? (this.root?.split(/[\\/]/).pop() ?? "")
-        : this.mode === "comments"
-          ? tabName
-          : "";
-    const add = this.files.reduce((n, f) => n + f.add, 0);
-    const del = this.files.reduce((n, f) => n + f.del, 0);
+      ? this.open.commitShort
+        ? `${this.open.commitShort} · ${this.open.path}`
+        : this.open.path
+      : inCommit
+        ? this.selectedCommit.subject
+        : this.mode === "files"
+          ? (this.root?.split(/[\\/]/).pop() ?? "")
+          : this.mode === "comments"
+            ? tabName
+            : "";
+    const statFiles = inCommit ? (this.selectedCommit.files ?? []) : this.files;
+    const add = statFiles.reduce((n, f) => n + f.add, 0);
+    const del = statFiles.reduce((n, f) => n + f.del, 0);
 
     const writing =
       this.editing || this.replying
@@ -3666,6 +4262,8 @@ export class Panel {
       (this.mode === "comments" && !this.open);
     const showCommit =
       this.mode === "changes" &&
+      !this.selectedCommit &&
+      !this.open?.commit &&
       this.repo &&
       (this.files.length > 0 || Boolean(this.commitError) || this.committing);
     const canCommit = Boolean(
@@ -3684,7 +4282,7 @@ export class Panel {
       .items_center()
       .border_b(1)
       .border_color(t.border)
-      .when(Boolean(this.open), (e) =>
+      .when(Boolean(this.open || inCommit), (e) =>
         e.child(
           div()
             .id("review-back")
@@ -3709,7 +4307,7 @@ export class Panel {
             .border_color(t.border)
             .text_size(10)
             .text_color(t.muted)
-            .child(`${this.files.length} files`),
+            .child(`${statFiles.length} ${statFiles.length === 1 ? "file" : "files"}`),
         ),
       )
       .when(
@@ -3803,7 +4401,7 @@ export class Panel {
             .child(this.copied ? "Copied" : "Copy"),
         ),
       )
-      .when(openMd && !this.notice, (e) =>
+      .when(openMd && !this.notice && !this.open?.commit, (e) =>
         e.child(
           div()
             .id("md-reader")

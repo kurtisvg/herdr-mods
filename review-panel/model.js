@@ -2624,6 +2624,109 @@ export function parseDiffChangedLines(diffText) {
   return { added, modified };
 }
 
+// Parses NUL-delimited `<count|-><TAB><path>` output for untracked file line counts.
+export function parseUntrackedCounts(stdout) {
+  const out = new Map();
+  if (!stdout) return out;
+  for (const item of String(stdout).split("\0")) {
+    if (!item) continue;
+    const tab = item.indexOf("\t");
+    if (tab < 0) continue;
+    const raw = item.slice(0, tab);
+    const path = item.slice(tab + 1);
+    if (!path) continue;
+    const binary = raw === "-";
+    out.set(path, { add: binary ? 0 : Number(raw) || 0, del: 0, binary });
+  }
+  return out;
+}
+
+// Compacts git's relative date (`"3 hours ago"`, `"2 weeks ago"`) for tight rows.
+export function shortWhen(rel) {
+  const s = String(rel ?? "").trim().toLowerCase();
+  const m = s.match(/^(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago$/);
+  if (!m) return String(rel ?? "").trim();
+  const units = {
+    second: "s",
+    minute: "m",
+    hour: "h",
+    day: "d",
+    week: "w",
+    month: "mo",
+    year: "y",
+  };
+  return `${m[1]}${units[m[2]]}`;
+}
+
+// Parses `git log -z --format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D` output.
+export function parseCommitLog(stdout) {
+  const commits = [];
+  if (!stdout) return commits;
+  for (const entry of String(stdout).split("\0")) {
+    if (!entry) continue;
+    const [hash, short, subject, author, when, rawRefs = ""] = entry.split("\x1f");
+    if (!hash || !short) continue;
+    const refs = rawRefs
+      .split(",")
+      .map((r) => r.trim())
+      .filter(Boolean);
+    const isHead = refs.some((r) => r === "HEAD" || r.startsWith("HEAD -> "));
+    const branch = refs
+      .map((r) => (r.startsWith("HEAD -> ") ? r.slice(8).trim() : r))
+      .find(
+        (r) =>
+          r !== "HEAD" &&
+          !r.startsWith("origin/") &&
+          !r.startsWith("tag: "),
+      );
+    const tag = refs
+      .find((r) => r.startsWith("tag: "))
+      ?.slice(5)
+      .trim();
+    commits.push({
+      hash,
+      short,
+      subject: subject ?? "",
+      author: author ?? "",
+      when: when ?? "",
+      shortWhen: shortWhen(when ?? ""),
+      refs,
+      isHead,
+      label: branch || tag || null,
+    });
+  }
+  return commits;
+}
+
+// Parses `git diff-tree --no-commit-id --root -m --first-parent -r --no-renames`
+// `--name-status -z` and `--numstat -z` outputs into changed file entries.
+export function parseCommitFiles(nameStatusOut, numstatOut) {
+  const stats = new Map();
+  for (const item of String(numstatOut ?? "").split("\0")) {
+    if (!item) continue;
+    const [a, d, ...parts] = item.split("\t");
+    if (!parts.length) continue;
+    const path = parts.join("\t");
+    stats.set(path, {
+      add: Number(a) || 0,
+      del: Number(d) || 0,
+      binary: a === "-",
+    });
+  }
+  const files = [];
+  const tokens = String(nameStatusOut ?? "").split("\0");
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const rawStatus = tokens[i];
+    const path = tokens[i + 1];
+    if (!rawStatus || !path) continue;
+    const code = rawStatus[0];
+    const status = code === "A" ? "A" : code === "D" ? "D" : "M";
+    const st = stats.get(path) ?? { add: 0, del: 0, binary: false };
+    files.push({ path, status, ...st });
+  }
+  return files;
+}
+
 // ---------------------------------------------------------------- markdown wrapping
 
 function scanCodeSpan(text, start) {

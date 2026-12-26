@@ -37,6 +37,10 @@ import {
   segmentOffsetToLines,
   segmentLinesToOffset,
   parseDiffChangedLines,
+  parseUntrackedCounts,
+  shortWhen,
+  parseCommitLog,
+  parseCommitFiles,
   wrapParagraphBlock,
   bareFences,
   blockFor,
@@ -2434,4 +2438,51 @@ test("markdownPreviewSegments propagates reference link definitions across split
     segs[0].text.slice(hl.start, hl.end),
     "See [HTTP/1.1 Upgrade][upgrade], and [RFC][rfc].",
   );
+});
+
+test("parseUntrackedCounts parses line counts and binary markers", () => {
+  const out = parseUntrackedCounts("42\tsrc/new.js\x00-\timg/logo.png\x000\tempty.txt\x00");
+  assert.deepEqual(out.get("src/new.js"), { add: 42, del: 0, binary: false });
+  assert.deepEqual(out.get("img/logo.png"), { add: 0, del: 0, binary: true });
+  assert.deepEqual(out.get("empty.txt"), { add: 0, del: 0, binary: false });
+});
+
+test("parseCommitLog and shortWhen parse NUL-delimited git log records", () => {
+  assert.equal(shortWhen("3 hours ago"), "3h");
+  assert.equal(shortWhen("2 weeks ago"), "2w");
+  assert.equal(shortWhen("1 month ago"), "1mo");
+  const raw =
+    "abc12345\x1fabc1234\x1ffeat: hello\x1fKurtis\x1f5 minutes ago\x1fHEAD -> main, origin/main\0" +
+    "def67890\x1fdef6789\x1ffix: bug\x1fAlice\x1f2 days ago\x1ftag: v1.0\0";
+  const list = parseCommitLog(raw);
+  assert.equal(list.length, 2);
+  assert.deepEqual(
+    {
+      short: list[0].short,
+      subject: list[0].subject,
+      shortWhen: list[0].shortWhen,
+      isHead: list[0].isHead,
+      label: list[0].label,
+    },
+    {
+      short: "abc1234",
+      subject: "feat: hello",
+      shortWhen: "5m",
+      isHead: true,
+      label: "main",
+    },
+  );
+  assert.equal(list[1].isHead, false);
+  assert.equal(list[1].label, "v1.0");
+  assert.equal(list[1].shortWhen, "2d");
+});
+
+test("parseCommitFiles pairs name-status and numstat outputs", () => {
+  const ns = "A\0new.md\0M\0src/app.js\0D\0old.png\0";
+  const num = "18\t0\tnew.md\x005\t2\tsrc/app.js\x00-\t-\told.png\x00";
+  assert.deepEqual(parseCommitFiles(ns, num), [
+    { path: "new.md", status: "A", add: 18, del: 0, binary: false },
+    { path: "src/app.js", status: "M", add: 5, del: 2, binary: false },
+    { path: "old.png", status: "D", add: 0, del: 0, binary: true },
+  ]);
 });
