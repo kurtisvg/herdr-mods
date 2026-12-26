@@ -1773,16 +1773,28 @@ export class Panel {
       this.mdSource = null;
       this.previewCacheKey = null;
       this.cancel();
-      if (mode === "edit" && prev === "comment" && this.editor && scrollY > 0) {
-        // EditorState.set_selected_range places the line ~28% down the viewport.
-        const targetLine =
-          this.start +
-          Math.max(0, Math.round((scrollY + viewH * 0.28) / 18.6));
-        const textLines = liveText.split("\n");
-        const clamped = Math.min(textLines.length - 1, targetLine);
-        let charOff = 0;
-        for (let k = 0; k < clamped; k++) charOff += textLines[k].length + 1;
-        this.editor.set_selected_range({ start: charOff, end: charOff });
+      if (mode === "edit" && prev === "comment") {
+        this.savedCommentScroll = {
+          path: this.open.path,
+          start: this.start,
+          y: scrollY,
+          viewH,
+        };
+        if (this.editor) {
+          if (scrollY > 0) {
+            // EditorState.set_selected_range places the line ~28% down the viewport.
+            const targetLine =
+              this.start +
+              Math.max(0, Math.round((scrollY + viewH * 0.28) / 18.6));
+            const textLines = liveText.split("\n");
+            const clamped = Math.min(textLines.length - 1, targetLine);
+            let charOff = 0;
+            for (let k = 0; k < clamped; k++) charOff += textLines[k].length + 1;
+            this.editor.set_selected_range({ start: charOff, end: charOff });
+          } else {
+            this.editor.set_selected_range({ start: 0, end: 0 });
+          }
+        }
       }
     } else {
       this.rows = fileRows(liveText);
@@ -1805,24 +1817,26 @@ export class Panel {
       }
       if (prev === "edit") {
         this.carryEditorSelection(liveText);
-        if (!this.pick && !this.blocks && this.rows.length) {
-          let range = null;
-          try {
-            range = this.editor?.selected_range() ?? null;
-          } catch {
-            range = null;
-          }
-          if (range && range.start > 0) {
-            const { anchor } = editorLines(
-              liveText,
-              range.start,
-              range.start,
-              this.rows.length,
-            );
-            if (anchor > 0) {
-              this.start = Math.floor(anchor / PAGE) * PAGE;
-              this.revealRow = anchor;
-            }
+        const saved = this.savedCommentScroll;
+        this.savedCommentScroll = null;
+        if (
+          !this.pick &&
+          !this.blocks &&
+          this.rows.length &&
+          saved?.path === this.open.path
+        ) {
+          const maxStart = Math.floor((this.rows.length - 1) / PAGE) * PAGE;
+          this.start = Math.max(0, Math.min(saved.start, maxStart));
+          if (saved.y > 0) {
+            const midRow =
+              this.start +
+              Math.max(0, Math.round((saved.y + saved.viewH * 0.5) / 18.6));
+            this.revealRow = Math.min(this.rows.length - 1, midRow);
+            this.revealRowStrategy = "center";
+          } else {
+            this.revealRow = null;
+            this.revealRowStrategy = null;
+            this.jump = "top";
           }
         }
       } else {
@@ -4139,8 +4153,12 @@ export class Panel {
         }
         out.push(r);
         if (this.revealRow === i) {
-          this.scroll.scroll_to_item(out.length - 1);
+          this.scroll.scroll_to_item(
+            out.length - 1,
+            this.revealRowStrategy ?? "top",
+          );
           this.revealRow = null;
+          this.revealRowStrategy = null;
         }
       }
       for (const c of under.get(i) ?? []) push(c);
