@@ -3489,6 +3489,9 @@ export class Panel {
   startSelectionComment(cx) {
     if (!this.mdSelection) return;
     const { from, to, excerpt, text } = this.mdSelection;
+    try {
+      globalThis.window?.getSelection?.()?.removeAllRanges?.();
+    } catch {}
     this.commentOnRange(from, to, excerpt || text, cx);
   }
 
@@ -3866,7 +3869,8 @@ export class Panel {
                 0,
                 Math.min(maxW - pillW, Math.round(loc.x - pillW / 2)),
               );
-              const top = loc.top >= 40 ? loc.top - 38 : loc.bottom + 8;
+              const spaceAbove = loc.viewportTop ?? loc.top;
+              const top = spaceAbove >= 42 ? loc.top - 38 : loc.bottom + 8;
               return h_flex()
                 .id("md-sel-popover")
                 .absolute()
@@ -4808,7 +4812,12 @@ export class Panel {
           if (writing) this.cancel();
           this.typingCommit = false;
           this.confirmDeleteAll = null;
-          this.mdSelection = null;
+          if (this.mdSelection) {
+            this.mdSelection = null;
+            try {
+              globalThis.window?.getSelection?.()?.removeAllRanges?.();
+            } catch {}
+          }
           this.focus(this.handle);
           cx.stop_propagation();
           cx.notify();
