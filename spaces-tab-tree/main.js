@@ -1521,6 +1521,70 @@ export default class Spaces extends View {
   }
 
   projectDropdown(themeColors, resolved, allSpaces) {
+    const isMobileUi = Boolean(
+      globalThis.window?.document?.querySelector?.(".herdr-mobile"),
+    );
+    if (isMobileUi) {
+      const activeCount =
+        resolved.spaceIds !== null ? resolved.spaceIds.length : allSpaces.length;
+      return h_flex()
+        .id("proj-mobile-summary")
+        .flex_none()
+        .mx(10)
+        .mt(8)
+        .mb(2)
+        .h(36)
+        .px(11)
+        .gap(8)
+        .items_center()
+        .rounded(9)
+        .border_1()
+        .border_color(resolved.activeColor ?? themeColors.border)
+        .bg(themeColors.surface)
+        .cursor_pointer()
+        .on_click(() =>
+          openOverlay({
+            mod: "mobile-shell",
+            kind: "dialog",
+            width: 0.94,
+            props: { role: "project-sheet" },
+          }),
+        )
+        .child(
+          div()
+            .size(9)
+            .flex_none()
+            .rounded(99)
+            .bg(resolved.activeColor ?? themeColors.dim)
+            .opacity(resolved.activeColor ? 1 : 0.6),
+        )
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(13)
+            .font_medium()
+            .text_color(themeColors.foreground)
+            .child(resolved.activeName ?? "All projects"),
+        )
+        .child(
+          div()
+            .flex_none()
+            .text_size(11.5)
+            .text_color(themeColors.dim)
+            .child(`${activeCount} ${activeCount === 1 ? "space" : "spaces"}`),
+        )
+        .when(resolved.hiddenBlockedCount > 0, (el) =>
+          el.child(div().size(8).flex_none().rounded(99).bg(themeColors.blocked)),
+        )
+        .child(
+          svg("mods/workspace-chrome/chevron-down.svg")
+            .size(12)
+            .flex_none()
+            .text_color(themeColors.muted),
+        );
+    }
     const items = resolved.config.items;
     const activeId = resolved.activeId;
     const activeCount =
