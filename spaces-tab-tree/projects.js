@@ -27,57 +27,15 @@ export function normalizeProjectsConfig(raw) {
     const name = typeof item.name === "string" ? item.name.trim() : "";
     if (!id || !name || seen.has(id)) continue;
     seen.add(id);
-    const color = COLOR_BY_KEY.has(item.color) ? item.color : PROJECT_COLORS[items.length % PROJECT_COLORS.length].key;
+    const color = COLOR_BY_KEY.has(item.color)
+      ? item.color
+      : PROJECT_COLORS[items.length % PROJECT_COLORS.length].key;
     const spaces = Array.isArray(item.spaces)
       ? [...new Set(item.spaces.filter((s) => typeof s === "string" && s.trim()))]
       : [];
-    const prefixes = Array.isArray(item.prefixes)
-      ? [...new Set(item.prefixes.map((p) => normalizePath(p)).filter(Boolean))]
-      : [];
-    items.push({ id, name, color, spaces, prefixes });
+    items.push({ id, name, color, spaces });
   }
   return { version: 1, items };
-}
-
-export function normalizePath(raw) {
-  const s = String(raw ?? "").trim().replace(/\\/g, "/");
-  if (!s) return "";
-  if (s === "/") return "/";
-  return s.replace(/\/+$/, "");
-}
-
-export function parsePrefixes(raw) {
-  if (!raw) return [];
-  return [
-    ...new Set(
-      String(raw)
-        .split(/[,\n]+/)
-        .map((s) => normalizePath(s))
-        .filter(Boolean),
-    ),
-  ];
-}
-
-export function formatPrefixes(prefixes) {
-  return Array.isArray(prefixes) ? prefixes.join(", ") : "";
-}
-
-export function folderMatchesPrefix(folder, prefix, homeDir = "") {
-  let f = normalizePath(folder);
-  let p = normalizePath(prefix);
-  if (!f || !p) return false;
-  if (homeDir) {
-    const h = normalizePath(homeDir);
-    if (p === "~") p = h;
-    else if (p.startsWith("~/")) p = `${h}/${p.slice(2)}`;
-    if (f === "~") f = h;
-    else if (f.startsWith("~/")) f = `${h}/${f.slice(2)}`;
-  }
-  if (p.endsWith("*")) {
-    const base = p.slice(0, -1);
-    return base.length > 0 && f.startsWith(base);
-  }
-  return f === p || f.startsWith(`${p}/`);
 }
 
 export function slugifyProjectId(name, existingIds = new Set()) {
@@ -103,9 +61,6 @@ export function upsertProject(config, draft) {
   const spaces = Array.isArray(draft?.spaces)
     ? [...new Set(draft.spaces.filter((s) => typeof s === "string" && s.trim()))]
     : [];
-  const prefixes = Array.isArray(draft?.prefixes)
-    ? [...new Set(draft.prefixes.map((p) => normalizePath(p)).filter(Boolean))]
-    : parsePrefixes(draft?.prefixesText ?? "");
 
   const existingIds = new Set(norm.items.map((p) => p.id));
   const id =
@@ -113,7 +68,7 @@ export function upsertProject(config, draft) {
       ? draft.id
       : slugifyProjectId(name, existingIds);
 
-  const nextItem = { id, name, color, spaces, prefixes };
+  const nextItem = { id, name, color, spaces };
   const exists = existingIds.has(id);
   const items = exists
     ? norm.items.map((p) => (p.id === id ? nextItem : p))
@@ -146,25 +101,13 @@ export function toggleSpaceInProject(config, projectId, spaceId) {
   };
 }
 
-function spaceFolder(space, allPanes) {
-  const tabs = new Set((space.tabs ?? []).map((t) => t.id));
-  const live = (allPanes ?? []).find((p) => tabs.has(p.tab) && p.cwd)?.cwd;
-  return live || space.folder || "";
-}
-
 function higherStatus(a, b) {
   return (STATUS_RANK[b] ?? 0) > (STATUS_RANK[a] ?? 0) ? b : a;
 }
 
 // Resolves project membership, worktree inheritance, per-project urgency, and
 // the currently active space filter.
-export function resolveProjects(
-  rawConfig,
-  orderedRows,
-  allPanes,
-  rawActiveId,
-  homeDir = "",
-) {
+export function resolveProjects(rawConfig, orderedRows, rawActiveId) {
   const config = normalizeProjectsConfig(rawConfig);
   const byProjectId = new Map(config.items.map((p) => [p.id, new Set()]));
   const explicitBySpace = new Map();
@@ -184,28 +127,7 @@ export function resolveProjects(
     }
   }
 
-  // Pass 2: folder prefix rules
-  for (const project of config.items) {
-    if (!project.prefixes.length) continue;
-    const set = byProjectId.get(project.id);
-    for (const row of orderedRows) {
-      const id = row.w.id;
-      const folder = spaceFolder(row.w, allPanes);
-      const fallback = row.w.folder || "";
-      if (
-        project.prefixes.some(
-          (p) =>
-            folderMatchesPrefix(folder, p, homeDir) ||
-            (fallback && fallback !== folder && folderMatchesPrefix(fallback, p, homeDir)),
-        )
-      ) {
-        set.add(id);
-        if (!bySpaceId.has(id)) bySpaceId.set(id, project);
-      }
-    }
-  }
-
-  // Pass 3: worktrees inherit their parent main-checkout space's project(s)
+  // Pass 2: worktrees inherit their parent main-checkout space's project(s)
   // unless the worktree was explicitly assigned to a project of its own.
   for (const row of orderedRows) {
     if (!row.parent) continue;

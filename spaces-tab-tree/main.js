@@ -21,7 +21,6 @@ import {
   openOverlay,
   exec,
   hc,
-  home,
   theme,
   shared,
   setShared,
@@ -35,9 +34,6 @@ import {
   PROJECT_COLORS,
   projectColorHex,
   normalizeProjectsConfig,
-  formatPrefixes,
-  parsePrefixes,
-  folderMatchesPrefix,
   upsertProject,
   deleteProject,
   resolveProjects,
@@ -432,13 +428,8 @@ export default class Spaces extends View {
     this.projectMenuOpen = false;
     this.editingProject = null; // { id: string | null, color: string, spaces: Set<string>, confirmDelete: boolean }
     this.projectNameInput = InputState.new({ placeholder: "Project name (e.g. Homelab)" });
-    this.projectPrefixInput = InputState.new({
-      placeholder: "Auto-match paths (e.g. /workspace/herdr*)",
-    });
     this.projectNameInput.on("change", (_e, cx) => cx.notify());
-    this.projectPrefixInput.on("change", (_e, cx) => cx.notify());
     this.projectNameInput.on("submit", (_e, cx) => this.saveProject(cx));
-    this.projectPrefixInput.on("submit", (_e, cx) => this.saveProject(cx));
     if (checking()) return;
 
     this.refreshMachines(cx);
@@ -1470,7 +1461,6 @@ export default class Spaces extends View {
         confirmDelete: false,
       };
       this.projectNameInput.set_value(project.name);
-      this.projectPrefixInput.set_value(formatPrefixes(project.prefixes));
     } else {
       const nextColor =
         PROJECT_COLORS[config.items.length % PROJECT_COLORS.length].key;
@@ -1482,7 +1472,6 @@ export default class Spaces extends View {
         confirmDelete: false,
       };
       this.projectNameInput.set_value("");
-      this.projectPrefixInput.set_value("");
     }
     cx.notify();
   }
@@ -1503,7 +1492,6 @@ export default class Spaces extends View {
       name,
       color: this.editingProject.color,
       spaces: [...this.editingProject.spaces],
-      prefixes: parsePrefixes(this.projectPrefixInput.value()),
     });
     setShared("projects.config", nextConfig);
     const saved =
@@ -1785,23 +1773,17 @@ export default class Spaces extends View {
       );
   }
 
-  projectEditorCard(themeColors, allRows, allPanes, homeDir) {
+  projectEditorCard(themeColors, allRows) {
     const draft = this.editingProject;
     if (!draft) return null;
     const stop = (e) => e.stop_propagation?.();
-    const prefixes = parsePrefixes(this.projectPrefixInput.value());
     const canSave = Boolean(this.projectNameInput.value().trim());
 
     const spaceChecks = allRows
       .filter((row) => !row.parent)
       .map((row) => {
         const sp = row.w;
-        const folder = place(sp, allPanes) || sp.folder || "";
-        const autoMatched = prefixes.some((p) =>
-          folderMatchesPrefix(folder, p, homeDir),
-        );
-        const explicit = draft.spaces.has(sp.id);
-        const checked = explicit || autoMatched;
+        const checked = draft.spaces.has(sp.id);
         return h_flex()
           .id(`proj-check-${sp.id}`)
           .h(24)
@@ -1833,15 +1815,6 @@ export default class Spaces extends View {
               .text_size(11.5)
               .text_color(checked ? themeColors.foreground : themeColors.muted)
               .child(sp.name),
-          )
-          .when(autoMatched && !explicit, (el) =>
-            el.child(
-              div()
-                .flex_none()
-                .text_size(10)
-                .text_color(themeColors.dim)
-                .child("auto"),
-            ),
           );
       });
 
@@ -1927,27 +1900,7 @@ export default class Spaces extends View {
             }),
           ),
       )
-      .child(
-        div()
-          .id("proj-prefix-wrap")
-          .w_full()
-          .h(26)
-          .px(8)
-          .flex()
-          .items_center()
-          .rounded(6)
-          .border_1()
-          .border_color(themeColors.border)
-          .bg(themeColors.background)
-          .cursor_text()
-          .on_mouse_down("left", stop)
-          .child(
-            Input.new(this.projectPrefixInput)
-              .h_full()
-              .text_size(11)
-              .text_color(themeColors.foreground),
-          ),
-      )
+
       .child(
         v_flex()
           .gap(2)
@@ -2499,14 +2452,11 @@ export default class Spaces extends View {
     const allPanes = panes();
     const shownAddress = collapsed ? null : focused()?.agent;
     syncSpaceColors(allSpaces);
-    const homeDir = typeof home === "function" ? home() || "" : "";
     const allRows = this.ordered(allSpaces, allPanes);
     const resolved = resolveProjects(
       shared("projects.config"),
       allRows,
-      allPanes,
       this.activeProjectId(),
-      homeDir,
     );
     this.syncProjectsResolved(resolved.snapshot);
     const list = this.grouped(
@@ -2574,7 +2524,7 @@ export default class Spaces extends View {
         ),
       )
       .when(!collapsed && Boolean(this.editingProject), (el) =>
-        el.child(this.projectEditorCard(themeColors, allRows, allPanes, homeDir)),
+        el.child(this.projectEditorCard(themeColors, allRows)),
       )
       .child(
         h_flex()
