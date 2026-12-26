@@ -108,8 +108,8 @@ const PAGE = 300; // rows per page in Comment and diff views
 const SPAN_BUDGET = 1100; // max colored token divs once cached
 const FIRST_BUDGET = 700; // max colored token divs while tokenizing
 const TOK_SLICE = 40; // uncached lines tokenized per frame
-const CODE_CHAR_WIDTH = 7; // logical px per monospace char at 11px text_size
-const CODE_GUTTER_WIDTH = 72; // line number + diff sign + right padding (px)
+const CODE_CHAR_WIDTH = 7.4; // logical px per monospace char at 12px text_size
+const CODE_GUTTER_WIDTH = 74; // line number + divider + diff sign + right padding (px)
 const AUTOSAVE_MS = 800; // debounce after typing in Edit mode
 const CHANGED = 1000;
 const UNTRACKED_COUNT_CAP = 200;
@@ -3206,7 +3206,7 @@ export class Panel {
     return v_flex()
       .flex_none()
       .when(centered, (e) => e.w_full())
-      .when(!centered && width != null, (e) => e.w(width).ml(44))
+      .when(!centered && width != null, (e) => e.w(width).ml(58))
       .my(6)
       .p(10)
       .rounded(8)
@@ -3263,7 +3263,7 @@ export class Panel {
       .id(`c-${c.id}`)
       .flex_none()
       .when(Boolean(this.blocks), (e) => e.w_full())
-      .when(!this.blocks, (e) => e.w(width).ml(44))
+      .when(!this.blocks, (e) => e.w(width).ml(58))
       .my(4)
       .p(8)
       .gap(4)
@@ -3921,6 +3921,9 @@ export class Panel {
       number: t.ansi1,
       const: t.ansi6,
     };
+    const isDiff = this.rows.some(
+      (row) => row.kind === "+" || row.kind === "-" || row.kind === "@",
+    );
     const codeWidth = Math.max(80, (this.size?.width ?? 360) - CODE_GUTTER_WIDTH);
     const maxCols = Math.max(12, Math.floor(codeWidth / CODE_CHAR_WIDTH));
     let tokBudget = TOK_SLICE;
@@ -4041,11 +4044,11 @@ export class Panel {
         const r = h_flex()
           .id(`line-${i}`)
           .w_full()
-          .min_h(20)
-          .line_height("20px")
+          .min_h(19)
+          .line_height("19px")
           .flex_none()
-          .items_start()
-          .pr(12)
+          .items_stretch()
+          .pr(14)
           .font_family(mono)
           .cursor_pointer()
           .when(picked, (e) => e.bg(t.selected))
@@ -4056,21 +4059,28 @@ export class Panel {
           .on_mouse_move((_e, cx) => this.drag(i, cx))
           .child(
             div()
-              .w(36)
-              .mr(8)
+              .w(44)
+              .pl(6)
+              .pr(8)
               .flex_none()
+              .border_r(1)
+              .border_color(t.border)
               .text_right()
               .text_color(under.has(i) ? t.accent : t.dim)
+              .opacity(under.has(i) ? 1 : 0.72)
               .child(String(row.n)),
           )
-          .child(
-            div()
-              .w(8)
-              .mr(8)
-              .flex_none()
-              .text_color(signColor)
-              .child(row.kind === " " ? "" : row.kind),
-          );
+          .when(isDiff, (e) =>
+            e.child(
+              div()
+                .w(18)
+                .pl(8)
+                .flex_none()
+                .text_color(signColor)
+                .child(row.kind === " " ? "" : row.kind),
+            ),
+          )
+          .when(!isDiff, (e) => e.child(div().w(14).flex_none()));
         if (!colored) {
           const shown = row.show.replace(/^ +| (?= )/g, (m) => " ".repeat(m.length));
           r.child(div().flex_1().min_w(0).child(shown));
@@ -4885,13 +4895,14 @@ export class Panel {
             .flex_1()
             .min_h(0)
             .relative()
-            .text_size(11)
+            .text_size(12)
             .child(
               v_flex()
                 .id("review-code")
                 .absolute()
                 .inset_0()
                 .overflow_y_scroll()
+                .when(!this.blocks, (el) => el.py(10))
                 .track_scroll(this.scroll)
                 .children(
                   !this.ready
