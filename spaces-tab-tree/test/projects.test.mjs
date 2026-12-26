@@ -30,6 +30,12 @@ test("upsertProject, toggleSpaceInProject, and deleteProject maintain normalized
 
   cfg = deleteProject(cfg, "herdr-2");
   assert.equal(cfg.items.length, 1);
+
+  cfg = upsertProject(cfg, { name: "assistant", color: "ansi5", spaces: [] });
+  assert.deepEqual(
+    cfg.items.map((p) => p.name),
+    ["assistant", "Herdr"],
+  );
 });
 
 test("resolveProjects handles explicit spaces, worktree inheritance, and urgency", () => {

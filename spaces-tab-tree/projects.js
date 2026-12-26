@@ -35,6 +35,9 @@ export function normalizeProjectsConfig(raw) {
       : [];
     items.push({ id, name, color, spaces });
   }
+  items.sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+  );
   return { version: 1, items };
 }
 
@@ -73,6 +76,9 @@ export function upsertProject(config, draft) {
   const items = exists
     ? norm.items.map((p) => (p.id === id ? nextItem : p))
     : [...norm.items, nextItem];
+  items.sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+  );
   return { version: 1, items };
 }
 
