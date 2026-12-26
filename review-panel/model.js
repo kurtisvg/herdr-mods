@@ -500,7 +500,7 @@ export function resolveFileMode(saved, path, hasComments = false) {
       return saved.commenting ? "comment" : "edit";
     }
   }
-  return isMarkdown(path) || hasComments ? "comment" : "edit";
+  return "comment";
 }
 
 // FNV-1a hash used to key rendered markdown blocks by text.

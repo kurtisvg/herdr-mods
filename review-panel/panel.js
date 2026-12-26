@@ -4738,6 +4738,7 @@ export class Panel {
           return;
         }
         if (key === "escape") {
+          if (writing) this.cancel();
           this.typingCommit = false;
           this.confirmDeleteAll = null;
           this.mdSelection = null;

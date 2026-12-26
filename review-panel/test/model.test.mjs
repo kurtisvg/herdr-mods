@@ -2320,7 +2320,7 @@ test("partitionComments sorts open comments before resolved and optionally filte
 
 test("resolveFileMode picks defaults and migrates legacy mdMode/commenting records", () => {
   assert.equal(resolveFileMode(null, "README.md", false), "comment");
-  assert.equal(resolveFileMode(null, "app.js", false), "edit");
+  assert.equal(resolveFileMode(null, "app.js", false), "comment");
   assert.equal(resolveFileMode(null, "app.js", true), "comment");
 
   assert.equal(resolveFileMode({ fileMode: "comments" }, "app.js", false), "comments");
