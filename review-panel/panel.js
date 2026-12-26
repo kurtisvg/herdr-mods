@@ -1767,10 +1767,23 @@ export class Panel {
     this.hoveredBlock = null;
     this.mdSelection = null;
     if (mode === "edit" || mode === "comments") {
+      const scrollY = Math.abs(this.scroll.offset?.()?.y ?? 0);
+      const viewH = Math.max(0, this.scroll.viewport_size?.()?.height ?? 0);
       this.blocks = null;
       this.mdSource = null;
       this.previewCacheKey = null;
       this.cancel();
+      if (mode === "edit" && prev === "comment" && this.editor && scrollY > 0) {
+        // EditorState.set_selected_range places the line ~28% down the viewport.
+        const targetLine =
+          this.start +
+          Math.max(0, Math.round((scrollY + viewH * 0.28) / 18.6));
+        const textLines = liveText.split("\n");
+        const clamped = Math.min(textLines.length - 1, targetLine);
+        let charOff = 0;
+        for (let k = 0; k < clamped; k++) charOff += textLines[k].length + 1;
+        this.editor.set_selected_range({ start: charOff, end: charOff });
+      }
     } else {
       this.rows = fileRows(liveText);
       if (isMarkdown(this.open.path)) {
@@ -4007,10 +4020,11 @@ export class Panel {
         out.push(
           div()
             .w_full()
-            .min_h(20)
-            .line_height("20px")
+            .min_h("18.6px")
+            .line_height("18.6px")
             .flex_none()
             .px(12)
+            .whitespace_nowrap()
             .font_family(mono)
             .bg(t.raised)
             .text_color(t.dim)
@@ -4020,10 +4034,11 @@ export class Panel {
         out.push(
           div()
             .w_full()
-            .min_h(20)
-            .line_height("20px")
+            .min_h("18.6px")
+            .line_height("18.6px")
             .flex_none()
             .px(12)
+            .whitespace_nowrap()
             .font_family(mono)
             .text_color(t.dim)
             .child(row.show),
@@ -4032,23 +4047,19 @@ export class Panel {
         const picked = i >= lo && i <= hi;
         const spans = row.spans;
         const hasColor = Boolean(spans && (spans.length > 1 || spans[0][1]));
-        const wrapped =
-          hasColor && budget >= spans.length ? wrapSpans(spans, maxCols) : null;
-        const spanCount = wrapped
-          ? wrapped.reduce((n, line) => n + line.length, 0)
-          : 0;
-        const colored = Boolean(wrapped && budget >= spanCount);
-        if (colored) budget -= spanCount;
+        const colored = Boolean(hasColor && budget >= spans.length);
+        if (colored) budget -= spans.length;
         const signColor =
           row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
         const r = h_flex()
           .id(`line-${i}`)
           .w_full()
-          .min_h(19)
-          .line_height("19px")
+          .h("18.6px")
+          .line_height("18.6px")
           .flex_none()
           .items_stretch()
           .pr(14)
+          .whitespace_nowrap()
           .font_family(mono)
           .cursor_pointer()
           .when(picked, (e) => e.bg(t.selected))
@@ -4082,20 +4093,14 @@ export class Panel {
           )
           .when(!isDiff, (e) => e.child(div().w(14).flex_none()));
         if (!colored) {
-          const shown = row.show.replace(/^ +| (?= )/g, (m) => " ".repeat(m.length));
-          r.child(div().flex_1().min_w(0).child(shown));
-        } else if (wrapped.length === 1) {
-          r.child(h_flex().flex_1().min_w(0).children(wrapped[0].map(spanEl)));
+          const shown = row.show.replace(/^ +| (?= )/g, (m) => "\u00a0".repeat(m.length));
+          r.child(div().flex_none().whitespace_nowrap().child(shown));
         } else {
           r.child(
-            v_flex()
-              .flex_1()
-              .min_w(0)
-              .children(
-                wrapped.map((line) =>
-                  h_flex().w_full().children(line.map(spanEl)),
-                ),
-              ),
+            h_flex()
+              .flex_none()
+              .whitespace_nowrap()
+              .children(spans.map(spanEl)),
           );
         }
         out.push(r);
@@ -4901,8 +4906,8 @@ export class Panel {
                 .id("review-code")
                 .absolute()
                 .inset_0()
-                .overflow_y_scroll()
-                .when(!this.blocks, (el) => el.py(10))
+                .when(Boolean(this.blocks), (el) => el.overflow_y_scroll())
+                .when(!this.blocks, (el) => el.overflow_scroll().py(10))
                 .track_scroll(this.scroll)
                 .children(
                   !this.ready
