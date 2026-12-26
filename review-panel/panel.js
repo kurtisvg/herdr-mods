@@ -2105,6 +2105,9 @@ export class Panel {
 
   press(i, e, cx) {
     cx.stop_propagation();
+    try {
+      globalThis.window?.getSelection?.()?.removeAllRanges?.();
+    } catch {}
     const hadInline =
       Boolean(this.pick) &&
       !this.editing &&
@@ -4042,12 +4045,10 @@ export class Panel {
           cx.notify();
         })
         .child(label);
-    const spanEl = ([text, kind]) => {
-      const shown = text.replace(/ /g, "\u00a0");
-      return kind
-        ? div().flex_none().text_color(palette[kind]).child(shown)
-        : div().flex_none().child(shown);
-    };
+    const spanEl = ([text, kind]) =>
+      kind
+        ? div().flex_none().text_color(palette[kind]).child(text)
+        : div().flex_none().child(text);
 
     if (this.notice) {
       out.push(div().flex_none().px(12).py(8).text_color(t.dim).child(this.notice));
@@ -4103,6 +4104,52 @@ export class Panel {
         if (colored) budget -= spans.length;
         const signColor =
           row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+        const gutter = div()
+          .id(`gutter-${i}`)
+          .relative()
+          .w(44)
+          .pl(6)
+          .pr(8)
+          .flex_none()
+          .border_r(1)
+          .border_color(t.border)
+          .cursor_pointer()
+          .on_mouse_down("left", (e, cx) => this.press(i, e, cx))
+          .child(
+            div()
+              .id(`gutter-num-${i}`)
+              .w_full()
+              .text_right()
+              .text_color(under.has(i) || picked ? t.accent : t.dim)
+              .opacity(under.has(i) || picked ? 1 : 0.72)
+              .child(String(row.n)),
+          )
+          .when(!this.dragging, (e) =>
+            e.child(
+              div()
+                .id(`gutter-add-${i}`)
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                  div()
+                    .w(16)
+                    .h(16)
+                    .rounded(4)
+                    .bg(t.accent)
+                    .text_color(t.accent_foreground)
+                    .text_size(12)
+                    .line_height("16px")
+                    .font_medium()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child("+"),
+                ),
+            ),
+          );
         const r = h_flex()
           .id(`line-${i}`)
           .w_full()
@@ -4113,29 +4160,16 @@ export class Panel {
           .pr(14)
           .whitespace_nowrap()
           .font_family(mono)
-          .cursor_pointer()
           .when(picked, (e) => e.bg(t.selected))
           .when(!picked && row.kind === "+", (e) => e.bg(t.ansi2 + "18"))
           .when(!picked && row.kind === "-", (e) => e.bg(t.ansi1 + "18"))
           .when(!picked, (e) => e.hover((s) => s.bg(t.hover)))
-          .on_mouse_down("left", (e, cx) => this.press(i, e, cx))
           .on_mouse_move((_e, cx) => this.drag(i, cx))
-          .child(
-            div()
-              .w(44)
-              .pl(6)
-              .pr(8)
-              .flex_none()
-              .border_r(1)
-              .border_color(t.border)
-              .text_right()
-              .text_color(under.has(i) ? t.accent : t.dim)
-              .opacity(under.has(i) ? 1 : 0.72)
-              .child(String(row.n)),
-          )
+          .child(gutter)
           .when(isDiff, (e) =>
             e.child(
               div()
+                .id(`diff-sign-${i}`)
                 .w(18)
                 .pl(8)
                 .flex_none()
@@ -4143,15 +4177,25 @@ export class Panel {
                 .child(row.kind === " " ? "" : row.kind),
             ),
           )
-          .when(!isDiff, (e) => e.child(div().w(14).flex_none()));
+          .when(!isDiff, (e) =>
+            e.child(div().id(`diff-sign-${i}`).w(14).flex_none()),
+          );
         if (!colored) {
-          const shown = row.show.replace(/^ +| (?= )/g, (m) => "\u00a0".repeat(m.length));
-          r.child(div().flex_none().whitespace_nowrap().child(shown));
+          r.child(
+            div()
+              .id(`code-text-${i}`)
+              .flex_none()
+              .whitespace_nowrap()
+              .cursor_text()
+              .child(row.show),
+          );
         } else {
           r.child(
             h_flex()
+              .id(`code-text-${i}`)
               .flex_none()
               .whitespace_nowrap()
+              .cursor_text()
               .children(spans.map(spanEl)),
           );
         }
@@ -4794,7 +4838,11 @@ export class Panel {
           this.flushSave(cx);
           return;
         }
+        const hasDomSelection = Boolean(
+          globalThis.window?.getSelection?.()?.toString?.(),
+        );
         if (
+          !hasDomSelection &&
           shouldCopyQuote({
             mod,
             key,
