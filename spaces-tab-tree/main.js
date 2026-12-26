@@ -429,6 +429,7 @@ export default class Spaces extends View {
     this.collapsedTabs = readStoredSet("spaces.collapsedTabs");
     this.collapsedSubagents = new Set();
     this.lastProjectSnapshot = null;
+    this.projectMenuOpen = false;
     this.editingProject = null; // { id: string | null, color: string, spaces: Set<string>, confirmDelete: boolean }
     this.projectNameInput = InputState.new({ placeholder: "Project name (e.g. Homelab)" });
     this.projectPrefixInput = InputState.new({
@@ -1443,8 +1444,9 @@ export default class Spaces extends View {
 
   selectProject(id, resolved, allSpaces, cx) {
     const next = id || "all";
+    this.projectMenuOpen = false;
     setShared("projects.active", next === "all" ? null : next);
-    if (next !== "all" && next !== "active" && resolved) {
+    if (next !== "all" && resolved) {
       const members = resolved.byProjectId.get(next);
       if (members && members.size > 0) {
         const activeSpace = allSpaces.find((s) => s.active);
@@ -1458,6 +1460,7 @@ export default class Spaces extends View {
   }
 
   openProjectEditor(project, cx) {
+    this.projectMenuOpen = false;
     const config = normalizeProjectsConfig(shared("projects.config"));
     if (project) {
       this.editingProject = {
@@ -1529,10 +1532,11 @@ export default class Spaces extends View {
     if (!checking()) setShared("projects.resolved", snapshot);
   }
 
-  projectSwitcherBar(themeColors, resolved, allSpaces) {
+  projectDropdown(themeColors, resolved, allSpaces) {
     const items = resolved.config.items;
     const activeId = resolved.activeId;
-    const showActiveChip = items.length > 0 || allSpaces.length >= 5;
+    const activeCount =
+      resolved.spaceIds !== null ? resolved.spaceIds.length : allSpaces.length;
     const statusDotColor = (status) =>
       status === "blocked"
         ? themeColors.blocked
@@ -1542,110 +1546,243 @@ export default class Spaces extends View {
             ? themeColors.accent
             : null;
 
-    const pill = ({ id, label, active, colorDot, urgencyStatus, onClick, onEdit }) => {
-      const urgColor = !active ? statusDotColor(urgencyStatus) : null;
-      return h_flex()
-        .id(`proj-pill-${id}`)
-        .h(22)
-        .px(7)
-        .gap(5)
-        .flex_none()
-        .items_center()
-        .rounded(5)
-        .cursor_pointer()
-        .border_1()
-        .border_color(active ? themeColors.border : "transparent")
-        .bg(active ? themeColors.selected : themeColors.raised)
-        .text_size(11)
-        .text_color(active ? themeColors.foreground : themeColors.muted)
-        .hover((s) => s.bg(active ? themeColors.selected : themeColors.hover).text_color(themeColors.foreground))
-        .on_click((_e, cx) => onClick(cx))
-        .when(Boolean(colorDot), (el) =>
-          el.child(div().size(7).flex_none().rounded(99).bg(colorDot)),
-        )
-        .child(div().max_w(108).truncate().child(label))
-        .when(Boolean(urgColor), (el) =>
-          el.child(div().size(6).flex_none().rounded(99).bg(urgColor)),
-        )
-        .when(Boolean(onEdit), (el) =>
-          el.child(
-            div()
-              .id(`proj-edit-${id}`)
-              .pl(2)
-              .text_size(10)
-              .text_color(themeColors.dim)
-              .hover((s) => s.text_color(themeColors.foreground))
-              .on_mouse_down("left", (e) => e.stop_propagation?.())
-              .on_click((e, cx) => {
-                e.stop_propagation?.();
-                onEdit(cx);
-              })
-              .child("✎"),
-          ),
-        );
-    };
-
-    const chips = [
-      pill({
-        id: "all",
-        label: "All",
-        active: activeId === "all",
-        urgencyStatus: resolved.hiddenBlockedCount > 0 ? "blocked" : null,
-        onClick: (cx) => this.selectProject("all", resolved, allSpaces, cx),
-      }),
-    ];
-    if (showActiveChip) {
-      chips.push(
-        pill({
-          id: "active",
-          label: "Active",
-          active: activeId === "active",
-          onClick: (cx) => this.selectProject("active", resolved, allSpaces, cx),
-        }),
-      );
-    }
-    for (const p of items) {
-      const urg = resolved.urgency.get(p.id);
-      const isAct = activeId === p.id;
-      chips.push(
-        pill({
-          id: p.id,
-          label: p.name,
-          active: isAct,
-          colorDot: projectColorHex(p.color),
-          urgencyStatus: urg?.status ?? null,
-          onClick: (cx) => this.selectProject(p.id, resolved, allSpaces, cx),
-          onEdit: isAct ? (cx) => this.openProjectEditor(p, cx) : null,
-        }),
-      );
-    }
-    chips.push(
-      h_flex()
-        .id("proj-add")
-        .h(22)
-        .px(7)
-        .gap(3)
-        .flex_none()
-        .items_center()
-        .rounded(5)
-        .cursor_pointer()
-        .text_size(11)
-        .text_color(themeColors.dim)
-        .hover((s) => s.bg(themeColors.hover).text_color(themeColors.foreground))
-        .on_click((_e, cx) => this.openProjectEditor(null, cx))
-        .child(items.length === 0 ? "+ Project" : "+"),
-    );
-
-    return h_flex()
-      .id("projects-bar")
-      .flex_none()
-      .flex_wrap()
-      .px(10)
-      .pt(2)
-      .pb(6)
-      .gap(4)
+    const trigger = h_flex()
+      .id("proj-dropdown-trigger")
+      .h(30)
+      .w_full()
+      .px(9)
+      .gap(7)
       .items_center()
-      .children(chips);
+      .rounded(7)
+      .border_1()
+      .border_color(this.projectMenuOpen ? themeColors.accent : themeColors.border)
+      .bg(themeColors.surface)
+      .cursor_pointer()
+      .hover((s) => s.bg(themeColors.hover))
+      .on_click((_e, cx) => {
+        this.projectMenuOpen = !this.projectMenuOpen;
+        if (this.projectMenuOpen) this.editingProject = null;
+        cx.notify();
+      })
+      .child(
+        div()
+          .size(8)
+          .flex_none()
+          .rounded(99)
+          .bg(resolved.activeColor ?? themeColors.dim)
+          .opacity(resolved.activeColor ? 1 : 0.6),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(12)
+          .font_medium()
+          .text_color(themeColors.foreground)
+          .child(resolved.activeName ?? "All projects"),
+      )
+      .child(
+        div()
+          .flex_none()
+          .text_size(11)
+          .text_color(themeColors.dim)
+          .child(String(activeCount)),
+      )
+      .when(resolved.hiddenBlockedCount > 0, (el) =>
+        el.child(
+          div()
+            .size(7)
+            .flex_none()
+            .rounded(99)
+            .bg(themeColors.blocked)
+            .tooltip(
+              `${resolved.hiddenBlockedCount} blocked ${resolved.hiddenBlockedCount === 1 ? "space" : "spaces"} in other projects`,
+            ),
+        ),
+      )
+      .child(
+        svg("mods/workspace-chrome/chevron-down.svg")
+          .size(12)
+          .flex_none()
+          .text_color(
+            this.projectMenuOpen ? themeColors.foreground : themeColors.dim,
+          ),
+      );
+
+    const menuRows = [];
+    if (this.projectMenuOpen) {
+      const optionRow = ({
+        id,
+        label,
+        count,
+        colorDot,
+        selected,
+        urgencyStatus,
+        onSelect,
+        onEdit,
+      }) => {
+        const urgColor = statusDotColor(urgencyStatus);
+        return h_flex()
+          .id(`proj-opt-${id}`)
+          .h(28)
+          .px(8)
+          .gap(7)
+          .flex_none()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .when(selected, (el) => el.bg(themeColors.selected))
+          .hover((s) => s.bg(selected ? themeColors.selected : themeColors.hover))
+          .on_click((_e, cx) => onSelect(cx))
+          .child(
+            div()
+              .size(7)
+              .flex_none()
+              .rounded(99)
+              .bg(colorDot ?? themeColors.dim)
+              .opacity(colorDot ? 1 : 0.55),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(12)
+              .text_color(selected ? themeColors.foreground : themeColors.muted)
+              .child(label),
+          )
+          .when(Boolean(urgColor), (el) =>
+            el.child(div().size(6).flex_none().rounded(99).bg(urgColor)),
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(10.5)
+              .text_color(themeColors.dim)
+              .child(String(count)),
+          )
+          .when(Boolean(onEdit), (el) =>
+            el.child(
+              div()
+                .id(`proj-opt-edit-${id}`)
+                .px(3)
+                .py(1)
+                .rounded(4)
+                .text_size(10.5)
+                .text_color(themeColors.dim)
+                .hover((s) =>
+                  s.bg(themeColors.raised).text_color(themeColors.foreground),
+                )
+                .tooltip(`Edit ${label}`)
+                .on_mouse_down("left", (e) => e.stop_propagation?.())
+                .on_click((e, cx) => {
+                  e.stop_propagation?.();
+                  onEdit(cx);
+                })
+                .child(svg("mods/workspace-chrome/square-pen.svg").size(11)),
+            ),
+          )
+          .when(selected, (el) =>
+            el.child(
+              svg("mods/workspace-chrome/check.svg")
+                .size(12)
+                .flex_none()
+                .text_color(themeColors.foreground),
+            ),
+          );
+      };
+
+      menuRows.push(
+        optionRow({
+          id: "all",
+          label: "All",
+          count: allSpaces.length,
+          colorDot: null,
+          selected: activeId === "all",
+          urgencyStatus:
+            activeId !== "all" && resolved.hiddenBlockedCount > 0
+              ? "blocked"
+              : null,
+          onSelect: (cx) => this.selectProject("all", resolved, allSpaces, cx),
+          onEdit: null,
+        }),
+      );
+
+      if (items.length > 0) {
+        menuRows.push(
+          div().h(1).my(3).mx(4).flex_none().bg(themeColors.border),
+        );
+        for (const p of items) {
+          const urg = resolved.urgency.get(p.id);
+          menuRows.push(
+            optionRow({
+              id: p.id,
+              label: p.name,
+              count: urg?.count ?? 0,
+              colorDot: projectColorHex(p.color),
+              selected: activeId === p.id,
+              urgencyStatus: urg?.status ?? null,
+              onSelect: (cx) => this.selectProject(p.id, resolved, allSpaces, cx),
+              onEdit: (cx) => this.openProjectEditor(p, cx),
+            }),
+          );
+        }
+      }
+
+      menuRows.push(
+        div().h(1).my(3).mx(4).flex_none().bg(themeColors.border),
+      );
+      menuRows.push(
+        h_flex()
+          .id("proj-add")
+          .h(27)
+          .px(8)
+          .gap(7)
+          .flex_none()
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .text_size(11.5)
+          .text_color(themeColors.muted)
+          .hover((s) => s.bg(themeColors.hover).text_color(themeColors.foreground))
+          .on_click((_e, cx) => this.openProjectEditor(null, cx))
+          .child(
+            svg("mods/workspace-chrome/plus.svg")
+              .size(12)
+              .flex_none()
+              .text_color(themeColors.dim),
+          )
+          .child("New project"),
+      );
+    }
+
+    return v_flex()
+      .id("projects-switcher")
+      .flex_none()
+      .px(8)
+      .pt(4)
+      .pb(7)
+      .gap(4)
+      .border_b(1)
+      .border_color(themeColors.border)
+      .child(trigger)
+      .when(this.projectMenuOpen, (el) =>
+        el.child(
+          v_flex()
+            .id("proj-dropdown-menu")
+            .flex_none()
+            .max_h(260)
+            .p(4)
+            .rounded(8)
+            .border_1()
+            .border_color(themeColors.border)
+            .bg(themeColors.popover ?? themeColors.surface)
+            .overflow_y_scrollbar()
+            .mode("always")
+            .children(menuRows),
+        ),
+      );
   }
 
   projectEditorCard(themeColors, allRows, allPanes, homeDir) {
@@ -2058,11 +2195,7 @@ export default class Spaces extends View {
             div()
               .text_size(12)
               .text_color(themeColors.dim)
-              .child(
-                resolved.activeId === "active"
-                  ? "No spaces with active agents right now."
-                  : `No spaces in "${resolved.activeName}" yet.`,
-              ),
+              .child(`No spaces in "${resolved.activeName}" yet.`),
           )
           .when(Boolean(currentProj), (el) =>
             el.child(
@@ -2403,43 +2536,17 @@ export default class Spaces extends View {
       .min_h(0)
       .bg(themeColors.chrome)
       .text_size(13)
-      .child(
-        h_flex()
-          .h(31)
-          .pl(16)
-          .pr(10)
-          .items_center()
-          .justify_between()
-          .text_size(11.5)
-          .text_color(themeColors.dim)
-          .when(collapsed, (el) => el.pl(0).pr(0).justify_center())
-          .when(!collapsed, (el) => el.child("Spaces"))
-          .child(
-            div()
-              .id("space-new")
-              .size(26)
-              .flex_none()
-              .flex()
-              .items_center()
-              .justify_center()
-              .rounded(6)
-              .hover((s) =>
-                s.bg(themeColors.hover).text_color(themeColors.foreground),
-              )
-              .on_click(() => run("space.new"))
-              .child(svg("mods/workspace-chrome/plus.svg").size(14)),
-          ),
-      )
       .when(!collapsed, (el) =>
-        el.child(this.projectSwitcherBar(themeColors, resolved, allSpaces)),
+        el.child(this.projectDropdown(themeColors, resolved, allSpaces)),
       )
       .when(collapsed && resolved.config.items.length > 0, (el) =>
         el.child(
           railCell(
             div()
               .id("proj-rail-cycle")
-              .size(22)
-              .mb(4)
+              .size(24)
+              .mt(4)
+              .mb(2)
               .flex()
               .items_center()
               .justify_center()
@@ -2468,6 +2575,39 @@ export default class Spaces extends View {
       )
       .when(!collapsed && Boolean(this.editingProject), (el) =>
         el.child(this.projectEditorCard(themeColors, allRows, allPanes, homeDir)),
+      )
+      .child(
+        h_flex()
+          .h(31)
+          .pl(16)
+          .pr(10)
+          .items_center()
+          .justify_between()
+          .text_size(11.5)
+          .text_color(themeColors.dim)
+          .when(collapsed, (el) => el.pl(0).pr(0).justify_center())
+          .when(!collapsed, (el) => el.child("Spaces"))
+          .on_click((_e, cx) => {
+            if (this.projectMenuOpen) {
+              this.projectMenuOpen = false;
+              cx.notify();
+            }
+          })
+          .child(
+            div()
+              .id("space-new")
+              .size(26)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .hover((s) =>
+                s.bg(themeColors.hover).text_color(themeColors.foreground),
+              )
+              .on_click(() => run("space.new"))
+              .child(svg("mods/workspace-chrome/plus.svg").size(14)),
+          ),
       )
       .child(
         v_flex()

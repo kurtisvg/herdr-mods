@@ -252,19 +252,7 @@ export function resolveProjects(
   let activeColor = null;
   let spaceIds = null;
 
-  if (rawActiveId === "active") {
-    activeId = "active";
-    activeName = "Active";
-    const allowed = new Set();
-    for (const row of orderedRows) {
-      const s = row.w.status;
-      if (row.w.active || s === "blocked" || s === "done" || s === "working") {
-        allowed.add(row.w.id);
-        if (row.parent) allowed.add(row.parent.id);
-      }
-    }
-    spaceIds = orderedRows.filter((r) => allowed.has(r.w.id)).map((r) => r.w.id);
-  } else if (validProject) {
+  if (validProject) {
     activeId = validProject.id;
     activeName = validProject.name;
     activeColor = projectColorHex(validProject.color);

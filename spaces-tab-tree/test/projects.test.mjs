@@ -72,10 +72,6 @@ test("resolveProjects combines explicit spaces, prefixes, worktree inheritance, 
   assert.equal(res.urgency.get("homelab").status, "blocked");
   assert.equal(res.snapshot.bySpaceId["s-wt"].name, "Herdr");
 
-  const activeOnly = resolveProjects(cfg, rows, [], "active");
-  assert.equal(activeOnly.activeId, "active");
-  assert.deepEqual(activeOnly.spaceIds, ["s-main", "s-web", "s-home"]);
-
   const allView = resolveProjects(cfg, rows, [], "missing-id");
   assert.equal(allView.activeId, "all");
   assert.equal(allView.spaceIds, null);
