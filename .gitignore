@@ -5,3 +5,4 @@ jsconfig.json
 # installed packages (restore with npm install) and system files.
 node_modules/
 .DS_Store
+.fast-agent/
