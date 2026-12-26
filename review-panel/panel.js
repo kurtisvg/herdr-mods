@@ -1805,6 +1805,26 @@ export class Panel {
       }
       if (prev === "edit") {
         this.carryEditorSelection(liveText);
+        if (!this.pick && !this.blocks && this.rows.length) {
+          let range = null;
+          try {
+            range = this.editor?.selected_range() ?? null;
+          } catch {
+            range = null;
+          }
+          if (range && range.start > 0) {
+            const { anchor } = editorLines(
+              liveText,
+              range.start,
+              range.start,
+              this.rows.length,
+            );
+            if (anchor > 0) {
+              this.start = Math.floor(anchor / PAGE) * PAGE;
+              this.revealRow = anchor;
+            }
+          }
+        }
       } else {
         this.cancel();
       }
