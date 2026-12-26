@@ -412,6 +412,8 @@ export class Panel {
     this.history = [];
     this.revealRow = null;
     this.revealBlock = null;
+    this.revealDraft = false;
+    this.inlineDraftRendered = false;
     this.watched = null; // token of the watch loop that is current
     this.folderWatch = null; // the `watchFolder` call in flight, to cancel it
     this.diagrams = new Diagrams();
@@ -2114,7 +2116,10 @@ export class Panel {
   release(cx) {
     if (!this.dragging) return;
     this.dragging = false;
-    if (this.pick) this.focus(this.draft);
+    if (this.pick) {
+      this.revealDraft = true;
+      this.focus(this.draft);
+    }
     cx.notify();
   }
 
@@ -2182,10 +2187,12 @@ export class Panel {
     this.head = null;
     this.editing = c.id;
     this.replying = null;
+    this.unfolded.add(c.id);
     this.status = null;
     this.copied = false;
     this.draft.set_value(c.text);
     this.hasText = true;
+    this.reveal = c.id;
     this.focus(this.draft);
     cx.notify();
   }
@@ -2196,10 +2203,12 @@ export class Panel {
     this.head = null;
     this.editing = null;
     this.replying = c.id;
+    this.unfolded.add(c.id);
     this.status = null;
     this.copied = false;
     this.draft.set_value(c.reply ?? "");
     this.hasText = Boolean(c.reply);
+    this.reveal = c.id;
     this.focus(this.draft);
     cx.notify();
   }
@@ -3067,10 +3076,152 @@ export class Panel {
     return rows;
   }
 
+  inlineComposerCard(writing, t, { width = null, centered = false, embedded = false } = {}) {
+    const stop = (_e, cx) => cx.stop_propagation();
+    const isEdit = Boolean(this.editing);
+    const isReply = Boolean(this.replying);
+    const heading = isEdit
+      ? `Edit ${writing.id}`
+      : isReply
+        ? `Reply to ${writing.id}`
+        : `Comment on ${lines(writing)}`;
+    const saveLabel = isEdit
+      ? "Save"
+      : isReply
+        ? "Reply"
+        : "Add comment";
+    const hint = isReply
+      ? "⌘↵ saves · sent with next review"
+      : "⌘↵ adds comment · Esc cancels";
+    const rawExcerpt =
+      !isEdit && !isReply && writing?.excerpt
+        ? String(writing.excerpt).replace(/\s+/g, " ").trim()
+        : "";
+    const excerpt =
+      rawExcerpt.length > 72 ? `${rawExcerpt.slice(0, 71)}…` : rawExcerpt;
+
+    const btn = (id, label, enabled, primary, action) =>
+      div()
+        .id(id)
+        .h(26)
+        .px(10)
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(6)
+        .text_size(11.5)
+        .font_medium()
+        .when(primary, (e) =>
+          e
+            .bg(enabled ? t.solid : t.raised)
+            .text_color(enabled ? t.solid_foreground : t.dim),
+        )
+        .when(!primary, (e) =>
+          e
+            .border_1()
+            .border_color(t.border)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)),
+        )
+        .when(enabled, (e) => e.cursor_pointer())
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => {
+          if (enabled) action(cx);
+        })
+        .child(label);
+
+    const inner = v_flex()
+      .id(embedded ? `inline-composer-${writing.id}` : "inline-composer")
+      .w_full()
+      .gap(7)
+      .on_mouse_down("left", stop)
+      .when(!embedded, (e) =>
+        e.child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .text_size(11)
+            .text_color(t.muted)
+            .child(div().flex_none().font_medium().text_color(t.foreground).child(heading))
+            .when(Boolean(excerpt), (el) =>
+              el.child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_color(t.dim)
+                  .child(`“${excerpt}”`),
+              ),
+            )
+            .when(!excerpt, (el) => el.child(div().flex_1())),
+        ),
+      )
+      .child(
+        div()
+          .id("draft")
+          .w_full()
+          .p(8)
+          .rounded(7)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.background)
+          .cursor_text()
+          .on_mouse_down("left", stop)
+          .child(
+            Textarea.new(this.draft)
+              .w_full()
+              .h(76)
+              .text_size(12)
+              .text_color(t.foreground),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(hint))
+          .child(
+            btn("draft-cancel", "Cancel", true, false, (cx) => {
+              this.cancel();
+              cx.notify();
+            }),
+          )
+          .child(
+            btn("draft-save", saveLabel, this.hasText, true, (cx) =>
+              this.save(cx),
+            ),
+          ),
+      );
+
+    if (embedded) {
+      return v_flex()
+        .w_full()
+        .pt(7)
+        .mt(2)
+        .border_t(1)
+        .border_color(t.border)
+        .child(inner);
+    }
+
+    return v_flex()
+      .flex_none()
+      .when(centered, (e) => e.w_full())
+      .when(!centered && width != null, (e) => e.w(width).ml(44))
+      .my(6)
+      .p(10)
+      .rounded(8)
+      .border_1()
+      .border_color(t.accent)
+      .bg(t.surface ?? t.raised)
+      .child(inner);
+  }
+
   commentBox(c, t, width, flag) {
     const state = stateOf(c);
     const resolved = state === "resolved";
-    const folded = resolved && !this.unfolded.has(c.id);
+    const isEditing = this.editing === c.id;
+    const isReplying = this.replying === c.id;
+    const folded = resolved && !isEditing && !isReplying && !this.unfolded.has(c.id);
     const note = flag ?? (outdated(c, this.rows) ? "these lines have changed" : null);
     const link = (id, label, action) =>
       div()
@@ -3105,8 +3256,8 @@ export class Panel {
     const summary = (
       last ? `${last.by === "agent" ? "Agent" : "You"}: ${last.text}` : c.text
     ).split("\n")[0];
-    const activeBorder =
-      this.editing === c.id || this.replying === c.id ? t.accent : t.border;
+    const activeBorder = isEditing || isReplying ? t.accent : t.border;
+    if (isEditing || isReplying) this.inlineDraftRendered = true;
 
     return v_flex()
       .id(`c-${c.id}`)
@@ -3160,14 +3311,17 @@ export class Panel {
       )
       .when(!folded, (e) =>
         e
-          .children(body(c.text, t.foreground))
+          .when(!isEditing, (el) => el.children(body(c.text, t.foreground)))
+          .when(isEditing, (el) =>
+            el.child(this.inlineComposerCard(c, t, { embedded: true })),
+          )
           .children(
             (c.thread ?? []).map((m) =>
               said(m.by === "agent" ? "Agent" : "You", m.text, t.foreground),
             ),
           )
-          .when(Boolean(c.reply), (e) =>
-            e.child(
+          .when(Boolean(c.reply) && !isReplying, (el) =>
+            el.child(
               said(
                 "You · not sent",
                 c.reply ?? "",
@@ -3175,6 +3329,9 @@ export class Panel {
                 link(`discard-${c.id}`, "Discard", (cx) => this.discardReply(c, cx)),
               ),
             ),
+          )
+          .when(isReplying, (el) =>
+            el.child(this.inlineComposerCard(c, t, { embedded: true })),
           ),
       );
   }
@@ -3261,7 +3418,10 @@ export class Panel {
       this.pick = { ...this.pick, excerpt: String(excerptText).trim() };
     }
     this.mdSelection = null;
-    if (this.pick) this.focus(this.draft);
+    if (this.pick) {
+      this.revealDraft = true;
+      this.focus(this.draft);
+    }
     cx.notify();
   }
 
@@ -3335,7 +3495,17 @@ export class Panel {
       }
     }
 
-    const allBreaks = [...new Set([...anchorLines, ...diffBreakLines])].sort((a, b) => a - b);
+    const activeNewPick =
+      this.pick && !this.editing && !this.replying && !this.dragging
+        ? this.pick
+        : null;
+    const allBreaks = [
+      ...new Set([
+        ...anchorLines,
+        ...diffBreakLines,
+        ...(activeNewPick ? [activeNewPick.to] : []),
+      ]),
+    ].sort((a, b) => a - b);
     const dir = fullFilePath(this.root, this.open.path).replace(/\/[^/]*$/, "");
     const cacheKey = `${this.mdSource ?? ""}\0${this.on ?? ""}\0${allBreaks.join(",")}`;
     if (this.previewCacheKey !== cacheKey) {
@@ -3363,6 +3533,7 @@ export class Panel {
       if (at < 0) orphanComments.push(c);
       else under.set(at, [...(under.get(at) ?? []), c]);
     }
+    const draftAt = activeNewPick ? blockFor(segments, activeNewPick.to) : -1;
 
     const wrapCentered = (child, { pt = 0, pb = 12 } = {}) =>
       v_flex()
@@ -3712,6 +3883,19 @@ export class Panel {
       for (const c of under.get(i) ?? []) {
         pushComment(c);
       }
+      if (activeNewPick && draftAt === i) {
+        out.push(
+          wrapCentered(
+            this.inlineComposerCard(activeNewPick, t, { centered: true }),
+            { pt: 2, pb: 12 },
+          ),
+        );
+        this.inlineDraftRendered = true;
+        if (this.revealDraft) {
+          this.scroll.scroll_to_item(out.length - 1);
+          this.revealDraft = false;
+        }
+      }
     });
 
     this.reveal = null;
@@ -3911,6 +4095,20 @@ export class Panel {
         }
       }
       for (const c of under.get(i) ?? []) push(c);
+      if (
+        this.pick &&
+        !this.editing &&
+        !this.replying &&
+        !this.dragging &&
+        i === hi
+      ) {
+        out.push(this.inlineComposerCard(this.pick, t, { width: boxWidth }));
+        this.inlineDraftRendered = true;
+        if (this.revealDraft) {
+          this.scroll.scroll_to_item(out.length - 1);
+          this.revealDraft = false;
+        }
+      }
     }
     if (end < this.rows.length) {
       const lastRow = Math.min(this.rows.length, end + PAGE);
@@ -4137,6 +4335,7 @@ export class Panel {
           .child(String(counts.get(path))),
     };
     const marks = new Map(this.files.map((f) => [f.path, f.status]));
+    this.inlineDraftRendered = false;
     const listRows =
       this.mode === "changes"
         ? this.changeRows(t, badge, mono)
@@ -4817,7 +5016,7 @@ export class Panel {
             ),
         );
       })
-      .when(Boolean(writing), (e) => {
+      .when(Boolean(writing) && !this.inlineDraftRendered && !this.dragging, (e) => {
         const draftHeading = this.editing
           ? `Edit ${writing.id} on`
           : this.replying
