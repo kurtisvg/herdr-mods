@@ -316,6 +316,18 @@ function fullFilePath(root, path) {
   return path?.startsWith("/") ? path : `${root}/${path}`;
 }
 
+function isTouchUi() {
+  try {
+    const w = globalThis.window;
+    if (!w) return false;
+    if (w.document?.querySelector?.(".herdr-mobile")) return true;
+    if (w.matchMedia?.("(pointer: coarse)")?.matches) return true;
+    return (w.navigator?.maxTouchPoints ?? 0) > 0 && (w.innerWidth ?? 9999) <= 900;
+  } catch {
+    return false;
+  }
+}
+
 export class Panel {
   init(_props, cx) {
     const sharedMode = shared("review-panel.mode");
@@ -4025,6 +4037,7 @@ export class Panel {
         }
 
         const showPopover =
+          !isTouchUi() &&
           this.mdSelection?.segId === seg.id &&
           Boolean(this.mdSelection.localPosition) &&
           !this.pick &&
@@ -5280,101 +5293,116 @@ export class Panel {
               ),
           ),
       )
-      .when(Boolean(this.blocks && this.mdSelection && !this.mdSelection.localPosition && !writing), (e) => {
-        const sel = this.mdSelection;
-        const rangeLabel =
-          sel.from === sel.to ? `L${sel.from}` : `L${sel.from}–${sel.to}`;
-        const snippet = sel.text.replace(/\s+/g, " ").trim();
-        return e.child(
-          h_flex()
-            .flex_none()
-            .px(12)
-            .py(8)
-            .gap(8)
-            .items_center()
-            .border_t(1)
-            .border_color(t.border)
-            .bg(t.surface)
-            .child(
-              div()
-                .flex_none()
-                .px(6)
-                .py(2)
-                .rounded(4)
-                .bg(t.raised)
-                .text_size(11)
-                .text_color(t.muted)
-                .child(rangeLabel),
-            )
-            .child(
-              div()
-                .flex_1()
-                .min_w(0)
-                .truncate()
-                .text_size(12)
-                .text_color(t.muted)
-                .child(`“${snippet}”`),
-            )
-            .child(
-              div()
-                .id("md-sel-copy")
-                .h(26)
-                .px(9)
-                .flex_none()
-                .flex()
-                .items_center()
-                .rounded(6)
-                .border_1()
-                .border_color(t.border)
-                .cursor_pointer()
-                .text_size(11.5)
-                .text_color(this.copied ? t.ansi2 : t.muted)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => this.copyQuote([sel.text], cx))
-                .child(this.copied ? "Copied" : "Copy"),
-            )
-            .child(
-              div()
-                .id("md-sel-comment")
-                .h(26)
-                .px(10)
-                .flex_none()
-                .flex()
-                .items_center()
-                .rounded(6)
-                .cursor_pointer()
-                .bg(t.solid)
-                .text_size(11.5)
-                .font_medium()
-                .text_color(t.solid_foreground)
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => this.startSelectionComment(cx))
-                .child("Comment"),
-            )
-            .child(
-              div()
-                .id("md-sel-clear")
-                .h(24)
-                .w(24)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(5)
-                .cursor_pointer()
-                .text_size(12)
-                .text_color(t.dim)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => {
-                  this.mdSelection = null;
-                  cx.notify();
-                })
-                .child("×"),
-            ),
-        );
-      })
+      .when(
+        Boolean(
+          this.blocks &&
+            this.mdSelection &&
+            (isTouchUi() || !this.mdSelection.localPosition) &&
+            !writing,
+        ),
+        (e) => {
+          const sel = this.mdSelection;
+          const touch = isTouchUi();
+          const rangeLabel =
+            sel.from === sel.to ? `L${sel.from}` : `L${sel.from}–${sel.to}`;
+          const snippet = sel.text.replace(/\s+/g, " ").trim();
+          const btnH = touch ? 34 : 26;
+          return e.child(
+            h_flex()
+              .id("md-sel-bar")
+              .flex_none()
+              .px(12)
+              .py(touch ? 9 : 8)
+              .gap(8)
+              .items_center()
+              .border_t(1)
+              .border_color(t.border)
+              .bg(t.surface)
+              .on_mouse_down("left", stop)
+              .child(
+                div()
+                  .flex_none()
+                  .px(6)
+                  .py(2)
+                  .rounded(4)
+                  .bg(t.raised)
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .child(rangeLabel),
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(12)
+                  .text_color(t.muted)
+                  .child(`“${snippet}”`),
+              )
+              .child(
+                div()
+                  .id("md-sel-copy")
+                  .h(btnH)
+                  .px(touch ? 12 : 9)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .rounded(7)
+                  .border_1()
+                  .border_color(t.border)
+                  .cursor_pointer()
+                  .text_size(touch ? 12.5 : 11.5)
+                  .text_color(this.copied ? t.ansi2 : t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => this.copyQuote([sel.text], cx))
+                  .child(this.copied ? "Copied" : "Copy"),
+              )
+              .child(
+                div()
+                  .id("md-sel-comment")
+                  .h(btnH)
+                  .px(touch ? 14 : 10)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .rounded(7)
+                  .cursor_pointer()
+                  .bg(t.solid)
+                  .text_size(touch ? 12.5 : 11.5)
+                  .font_medium()
+                  .text_color(t.solid_foreground)
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => this.startSelectionComment(cx))
+                  .child("Comment"),
+              )
+              .child(
+                div()
+                  .id("md-sel-clear")
+                  .h(btnH)
+                  .w(btnH)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(7)
+                  .cursor_pointer()
+                  .text_size(touch ? 14 : 12)
+                  .text_color(t.dim)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => {
+                    this.mdSelection = null;
+                    try {
+                      globalThis.window?.getSelection?.()?.removeAllRanges?.();
+                    } catch {}
+                    cx.notify();
+                  })
+                  .child("×"),
+              ),
+          );
+        },
+      )
       .when(Boolean(writing) && !this.inlineDraftRendered && !this.dragging, (e) => {
         const draftHeading = this.editing
           ? `Edit ${writing.id} on`
