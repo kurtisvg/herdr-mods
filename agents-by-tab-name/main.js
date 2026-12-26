@@ -184,6 +184,8 @@ export default class Agents extends View {
     this.folded = new Set();
     this.hovered = null;
     this.listed = new Map();
+    this.showAllProjects = false;
+    this.lastProjectId = "all";
 
     // Keep each agent's last state and change timestamp (ms) across restarts.
     try {
@@ -795,17 +797,23 @@ export default class Agents extends View {
       );
   }
 
-  headerBar(colors, sort, totalCount, needsCount) {
+  headerBar(colors, sort, totalCount, needsCount, projMeta) {
+    const filtered = Boolean(projMeta?.filtered);
+    const showingAll = Boolean(projMeta?.showingAll);
+    const hiddenBlocked = projMeta?.hiddenBlocked ?? 0;
     return h_flex()
       .px(16)
       .h(34)
       .pt(6)
       .pb(2)
+      .gap(6)
       .flex_none()
       .items_center()
       .justify_between()
       .child(
         h_flex()
+          .flex_1()
+          .min_w(0)
           .gap(6)
           .items_center()
           .text_size(11.5)
@@ -821,25 +829,77 @@ export default class Agents extends View {
                 .text_color(colors.blocked)
                 .child(`${needsCount} ${needsCount === 1 ? "needs" : "need"} you`),
             ),
+          )
+          .when(filtered && !showingAll && hiddenBlocked > 0, (el) =>
+            el.child(
+              div()
+                .id("ag-proj-blocked")
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .cursor_pointer()
+                .bg(colors.raised)
+                .text_size(10)
+                .text_color(colors.blocked)
+                .hover((s) => s.bg(colors.hover))
+                .tooltip("Blocked agent in another project — click to show all")
+                .on_click((_e, cx) => {
+                  this.showAllProjects = true;
+                  cx.notify();
+                })
+                .child(`+${hiddenBlocked} other`),
+            ),
           ),
       )
       .child(
-        div()
-          .id("ag-sort")
-          .text_size(11)
-          .text_color(colors.dim)
-          .hover((style) => style.text_color(colors.foreground))
-          .on_click(() =>
-            openOverlay({
-              mod: "agents-by-tab-name",
-              kind: "popup",
-              width: 200,
-              height: 140,
-              props: { sortMenu: true },
-            }),
+        h_flex()
+          .flex_none()
+          .gap(6)
+          .items_center()
+          .when(filtered, (el) =>
+            el.child(
+              div()
+                .id("ag-proj-scope")
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .cursor_pointer()
+                .border_1()
+                .border_color(colors.border)
+                .bg(showingAll ? colors.selected : colors.raised)
+                .text_size(10)
+                .text_color(showingAll ? colors.foreground : colors.muted)
+                .hover((s) => s.bg(colors.hover).text_color(colors.foreground))
+                .tooltip(
+                  showingAll
+                    ? `Showing all projects — click to filter to ${projMeta.name}`
+                    : `Filtered to ${projMeta.name} — click to show all`,
+                )
+                .on_click((_e, cx) => {
+                  this.showAllProjects = !this.showAllProjects;
+                  cx.notify();
+                })
+                .child(showingAll ? "All" : projMeta.name),
+            ),
           )
-          .tooltip(`Sort agents: ${sort.label}`)
-          .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
+          .child(
+            div()
+              .id("ag-sort")
+              .text_size(11)
+              .text_color(colors.dim)
+              .hover((style) => style.text_color(colors.foreground))
+              .on_click(() =>
+                openOverlay({
+                  mod: "agents-by-tab-name",
+                  kind: "popup",
+                  width: 200,
+                  height: 140,
+                  props: { sortMenu: true },
+                }),
+              )
+              .tooltip(`Sort agents: ${sort.label}`)
+              .child(svg(`mods/workspace-chrome/${sort.icon}.svg`).size(14)),
+          ),
       );
   }
 
@@ -900,6 +960,41 @@ export default class Agents extends View {
     list = [...list, ...flatSubs];
     this.track(list, now);
 
+    const rawProj = shared("projects.resolved");
+    const proj =
+      rawProj && typeof rawProj === "object" && !Array.isArray(rawProj)
+        ? rawProj
+        : null;
+    const projActiveId =
+      typeof proj?.activeId === "string" ? proj.activeId : "all";
+    if (projActiveId !== this.lastProjectId) {
+      this.lastProjectId = projActiveId;
+      this.showAllProjects = false;
+    }
+    const projFiltered =
+      projActiveId !== "all" && Array.isArray(proj?.spaceIds);
+    const allowedSpaces = projFiltered ? new Set(proj.spaceIds) : null;
+    let hiddenCount = 0;
+    let hiddenBlocked = 0;
+    if (allowedSpaces) {
+      for (const agent of list) {
+        if (!allowedSpaces.has(agent.space)) {
+          hiddenCount += 1;
+          if (agent.status === "blocked") hiddenBlocked += 1;
+        }
+      }
+      if (!this.showAllProjects) {
+        list = list.filter((agent) => allowedSpaces.has(agent.space));
+      }
+    }
+    const projMeta = {
+      filtered: projFiltered,
+      showingAll: this.showAllProjects,
+      name: proj?.activeName || "Project",
+      hiddenCount,
+      hiddenBlocked,
+    };
+
     const tabCounts = new Map();
     for (const agent of list) {
       if (agent.tab) tabCounts.set(agent.tab, (tabCounts.get(agent.tab) ?? 0) + 1);
@@ -958,8 +1053,10 @@ export default class Agents extends View {
     }
 
     const emptyNotice =
-      "No agent status yet. Agents show up here when they report their " +
-      "status. Older versions and agents inside tmux may not.";
+      projMeta.filtered && !projMeta.showingAll && projMeta.hiddenCount > 0
+        ? `No agents in "${projMeta.name}" (${projMeta.hiddenCount} in other projects).`
+        : "No agent status yet. Agents show up here when they report their " +
+          "status. Older versions and agents inside tmux may not.";
 
     const bare = Boolean(props()?.bare);
     const needsCount = !byPriority
@@ -973,7 +1070,7 @@ export default class Agents extends View {
       .when(!bare, (panel) => panel.border_t(1).border_color(colors.border))
       .text_size(13)
       .when(!collapsed, (panel) =>
-        panel.child(this.headerBar(colors, sort, list.length, needsCount)),
+        panel.child(this.headerBar(colors, sort, list.length, needsCount, projMeta)),
       )
       .when(list.length === 0 && !collapsed, (panel) =>
         panel.child(

@@ -9,7 +9,7 @@
 // `spaces.worktrees` for `agents-by-tab-name`.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, Input, InputState } from "gpui-base";
 import {
   spaces,
   machines,
@@ -21,6 +21,7 @@ import {
   openOverlay,
   exec,
   hc,
+  home,
   theme,
   shared,
   setShared,
@@ -30,6 +31,17 @@ import {
   layoutOptions,
   checking,
 } from "herdr";
+import {
+  PROJECT_COLORS,
+  projectColorHex,
+  normalizeProjectsConfig,
+  formatPrefixes,
+  parsePrefixes,
+  folderMatchesPrefix,
+  upsertProject,
+  deleteProject,
+  resolveProjects,
+} from "./projects.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -416,6 +428,16 @@ export default class Spaces extends View {
     this.folded = readStoredSet("machines.folded");
     this.collapsedTabs = readStoredSet("spaces.collapsedTabs");
     this.collapsedSubagents = new Set();
+    this.lastProjectSnapshot = null;
+    this.editingProject = null; // { id: string | null, color: string, spaces: Set<string>, confirmDelete: boolean }
+    this.projectNameInput = InputState.new({ placeholder: "Project name (e.g. Homelab)" });
+    this.projectPrefixInput = InputState.new({
+      placeholder: "Auto-match paths (e.g. /workspace/herdr*)",
+    });
+    this.projectNameInput.on("change", (_e, cx) => cx.notify());
+    this.projectPrefixInput.on("change", (_e, cx) => cx.notify());
+    this.projectNameInput.on("submit", (_e, cx) => this.saveProject(cx));
+    this.projectPrefixInput.on("submit", (_e, cx) => this.saveProject(cx));
     if (checking()) return;
 
     this.refreshMachines(cx);
@@ -1414,11 +1436,476 @@ export default class Spaces extends View {
     return [cell(head), ...guidance, ...body];
   }
 
+  activeProjectId() {
+    const raw = shared("projects.active");
+    return typeof raw === "string" && raw.trim() ? raw.trim() : "all";
+  }
+
+  selectProject(id, resolved, allSpaces, cx) {
+    const next = id || "all";
+    setShared("projects.active", next === "all" ? null : next);
+    if (next !== "all" && next !== "active" && resolved) {
+      const members = resolved.byProjectId.get(next);
+      if (members && members.size > 0) {
+        const activeSpace = allSpaces.find((s) => s.active);
+        if (!activeSpace || !members.has(activeSpace.id)) {
+          const first = allSpaces.find((s) => members.has(s.id));
+          if (first) run("space.select", { id: first.id });
+        }
+      }
+    }
+    cx.notify();
+  }
+
+  openProjectEditor(project, cx) {
+    const config = normalizeProjectsConfig(shared("projects.config"));
+    if (project) {
+      this.editingProject = {
+        id: project.id,
+        color: project.color,
+        spaces: new Set(project.spaces),
+        confirmDelete: false,
+      };
+      this.projectNameInput.set_value(project.name);
+      this.projectPrefixInput.set_value(formatPrefixes(project.prefixes));
+    } else {
+      const nextColor =
+        PROJECT_COLORS[config.items.length % PROJECT_COLORS.length].key;
+      const activeSpace = spaces().find((s) => s.active);
+      this.editingProject = {
+        id: null,
+        color: nextColor,
+        spaces: new Set(activeSpace ? [activeSpace.id] : []),
+        confirmDelete: false,
+      };
+      this.projectNameInput.set_value("");
+      this.projectPrefixInput.set_value("");
+    }
+    cx.notify();
+  }
+
+  closeProjectEditor(cx) {
+    this.editingProject = null;
+    cx.notify();
+  }
+
+  saveProject(cx) {
+    if (!this.editingProject) return;
+    const name = this.projectNameInput.value().trim();
+    if (!name) return;
+    const current = normalizeProjectsConfig(shared("projects.config"));
+    const prevIds = new Set(current.items.map((p) => p.id));
+    const nextConfig = upsertProject(current, {
+      id: this.editingProject.id,
+      name,
+      color: this.editingProject.color,
+      spaces: [...this.editingProject.spaces],
+      prefixes: parsePrefixes(this.projectPrefixInput.value()),
+    });
+    setShared("projects.config", nextConfig);
+    const saved =
+      this.editingProject.id
+        ? nextConfig.items.find((p) => p.id === this.editingProject.id)
+        : nextConfig.items.find((p) => !prevIds.has(p.id));
+    this.editingProject = null;
+    if (saved) setShared("projects.active", saved.id);
+    cx.notify();
+  }
+
+  removeEditingProject(cx) {
+    if (!this.editingProject?.id) return;
+    const id = this.editingProject.id;
+    const current = normalizeProjectsConfig(shared("projects.config"));
+    setShared("projects.config", deleteProject(current, id));
+    if (this.activeProjectId() === id) setShared("projects.active", null);
+    this.editingProject = null;
+    cx.notify();
+  }
+
+  syncProjectsResolved(snapshot) {
+    const json = JSON.stringify(snapshot);
+    if (json === this.lastProjectSnapshot) return;
+    this.lastProjectSnapshot = json;
+    if (!checking()) setShared("projects.resolved", snapshot);
+  }
+
+  projectSwitcherBar(themeColors, resolved, allSpaces) {
+    const items = resolved.config.items;
+    const activeId = resolved.activeId;
+    const showActiveChip = items.length > 0 || allSpaces.length >= 5;
+    const statusDotColor = (status) =>
+      status === "blocked"
+        ? themeColors.blocked
+        : status === "done"
+          ? themeColors.done
+          : status === "working"
+            ? themeColors.accent
+            : null;
+
+    const pill = ({ id, label, active, colorDot, urgencyStatus, onClick, onEdit }) => {
+      const urgColor = !active ? statusDotColor(urgencyStatus) : null;
+      return h_flex()
+        .id(`proj-pill-${id}`)
+        .h(22)
+        .px(7)
+        .gap(5)
+        .flex_none()
+        .items_center()
+        .rounded(5)
+        .cursor_pointer()
+        .border_1()
+        .border_color(active ? themeColors.border : "transparent")
+        .bg(active ? themeColors.selected : themeColors.raised)
+        .text_size(11)
+        .text_color(active ? themeColors.foreground : themeColors.muted)
+        .hover((s) => s.bg(active ? themeColors.selected : themeColors.hover).text_color(themeColors.foreground))
+        .on_click((_e, cx) => onClick(cx))
+        .when(Boolean(colorDot), (el) =>
+          el.child(div().size(7).flex_none().rounded(99).bg(colorDot)),
+        )
+        .child(div().max_w(108).truncate().child(label))
+        .when(Boolean(urgColor), (el) =>
+          el.child(div().size(6).flex_none().rounded(99).bg(urgColor)),
+        )
+        .when(Boolean(onEdit), (el) =>
+          el.child(
+            div()
+              .id(`proj-edit-${id}`)
+              .pl(2)
+              .text_size(10)
+              .text_color(themeColors.dim)
+              .hover((s) => s.text_color(themeColors.foreground))
+              .on_mouse_down("left", (e) => e.stop_propagation?.())
+              .on_click((e, cx) => {
+                e.stop_propagation?.();
+                onEdit(cx);
+              })
+              .child("✎"),
+          ),
+        );
+    };
+
+    const chips = [
+      pill({
+        id: "all",
+        label: "All",
+        active: activeId === "all",
+        urgencyStatus: resolved.hiddenBlockedCount > 0 ? "blocked" : null,
+        onClick: (cx) => this.selectProject("all", resolved, allSpaces, cx),
+      }),
+    ];
+    if (showActiveChip) {
+      chips.push(
+        pill({
+          id: "active",
+          label: "Active",
+          active: activeId === "active",
+          onClick: (cx) => this.selectProject("active", resolved, allSpaces, cx),
+        }),
+      );
+    }
+    for (const p of items) {
+      const urg = resolved.urgency.get(p.id);
+      const isAct = activeId === p.id;
+      chips.push(
+        pill({
+          id: p.id,
+          label: p.name,
+          active: isAct,
+          colorDot: projectColorHex(p.color),
+          urgencyStatus: urg?.status ?? null,
+          onClick: (cx) => this.selectProject(p.id, resolved, allSpaces, cx),
+          onEdit: isAct ? (cx) => this.openProjectEditor(p, cx) : null,
+        }),
+      );
+    }
+    chips.push(
+      h_flex()
+        .id("proj-add")
+        .h(22)
+        .px(7)
+        .gap(3)
+        .flex_none()
+        .items_center()
+        .rounded(5)
+        .cursor_pointer()
+        .text_size(11)
+        .text_color(themeColors.dim)
+        .hover((s) => s.bg(themeColors.hover).text_color(themeColors.foreground))
+        .on_click((_e, cx) => this.openProjectEditor(null, cx))
+        .child(items.length === 0 ? "+ Project" : "+"),
+    );
+
+    return h_flex()
+      .id("projects-bar")
+      .flex_none()
+      .flex_wrap()
+      .px(10)
+      .pt(2)
+      .pb(6)
+      .gap(4)
+      .items_center()
+      .children(chips);
+  }
+
+  projectEditorCard(themeColors, allRows, allPanes, homeDir) {
+    const draft = this.editingProject;
+    if (!draft) return null;
+    const stop = (e) => e.stop_propagation?.();
+    const prefixes = parsePrefixes(this.projectPrefixInput.value());
+    const canSave = Boolean(this.projectNameInput.value().trim());
+
+    const spaceChecks = allRows
+      .filter((row) => !row.parent)
+      .map((row) => {
+        const sp = row.w;
+        const folder = place(sp, allPanes) || sp.folder || "";
+        const autoMatched = prefixes.some((p) =>
+          folderMatchesPrefix(folder, p, homeDir),
+        );
+        const explicit = draft.spaces.has(sp.id);
+        const checked = explicit || autoMatched;
+        return h_flex()
+          .id(`proj-check-${sp.id}`)
+          .h(24)
+          .px(6)
+          .gap(7)
+          .flex_none()
+          .items_center()
+          .rounded(5)
+          .cursor_pointer()
+          .hover((s) => s.bg(themeColors.hover))
+          .on_click((_e, cx) => {
+            if (draft.spaces.has(sp.id)) draft.spaces.delete(sp.id);
+            else draft.spaces.add(sp.id);
+            cx.notify();
+          })
+          .child(
+            div()
+              .w(14)
+              .flex_none()
+              .text_size(12)
+              .text_color(checked ? themeColors.accent : themeColors.dim)
+              .child(checked ? "☑" : "☐"),
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11.5)
+              .text_color(checked ? themeColors.foreground : themeColors.muted)
+              .child(sp.name),
+          )
+          .when(autoMatched && !explicit, (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(10)
+                .text_color(themeColors.dim)
+                .child("auto"),
+            ),
+          );
+      });
+
+    return v_flex()
+      .id("project-editor")
+      .flex_none()
+      .mx(8)
+      .mb(8)
+      .p(10)
+      .gap(8)
+      .rounded(8)
+      .border_1()
+      .border_color(themeColors.border)
+      .bg(themeColors.surface)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(themeColors.foreground)
+              .child(draft.id ? "Edit project" : "New project"),
+          )
+          .child(
+            div()
+              .id("proj-editor-close")
+              .px(4)
+              .cursor_pointer()
+              .text_size(12)
+              .text_color(themeColors.dim)
+              .hover((s) => s.text_color(themeColors.foreground))
+              .on_click((_e, cx) => this.closeProjectEditor(cx))
+              .child("×"),
+          ),
+      )
+      .child(
+        div()
+          .id("proj-name-wrap")
+          .w_full()
+          .h(28)
+          .px(8)
+          .flex()
+          .items_center()
+          .rounded(6)
+          .border_1()
+          .border_color(themeColors.border)
+          .bg(themeColors.background)
+          .cursor_text()
+          .on_mouse_down("left", stop)
+          .child(
+            Input.new(this.projectNameInput)
+              .h_full()
+              .text_size(12)
+              .text_color(themeColors.foreground),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().text_size(11).text_color(themeColors.dim).child("Color"))
+          .children(
+            PROJECT_COLORS.map((c) => {
+              const selected = draft.color === c.key;
+              return div()
+                .id(`proj-color-${c.key}`)
+                .size(16)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(99)
+                .cursor_pointer()
+                .border_1()
+                .border_color(selected ? themeColors.foreground : "transparent")
+                .on_click((_e, cx) => {
+                  draft.color = c.key;
+                  cx.notify();
+                })
+                .child(div().size(10).rounded(99).bg(c.hex));
+            }),
+          ),
+      )
+      .child(
+        div()
+          .id("proj-prefix-wrap")
+          .w_full()
+          .h(26)
+          .px(8)
+          .flex()
+          .items_center()
+          .rounded(6)
+          .border_1()
+          .border_color(themeColors.border)
+          .bg(themeColors.background)
+          .cursor_text()
+          .on_mouse_down("left", stop)
+          .child(
+            Input.new(this.projectPrefixInput)
+              .h_full()
+              .text_size(11)
+              .text_color(themeColors.foreground),
+          ),
+      )
+      .child(
+        v_flex()
+          .gap(2)
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(themeColors.dim)
+              .child("Spaces (worktrees follow their repo)"),
+          )
+          .child(
+            v_flex()
+              .id("proj-space-list")
+              .max_h(156)
+              .overflow_y_scrollbar()
+              .mode("always")
+              .children(spaceChecks),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .justify_between()
+          .child(
+            draft.id
+              ? div()
+                  .id("proj-delete")
+                  .px(6)
+                  .py(3)
+                  .rounded(5)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(themeColors.ansi1)
+                  .hover((s) => s.bg(themeColors.hover))
+                  .on_click((_e, cx) => {
+                    if (draft.confirmDelete) {
+                      this.removeEditingProject(cx);
+                    } else {
+                      draft.confirmDelete = true;
+                      cx.notify();
+                    }
+                  })
+                  .child(draft.confirmDelete ? "Confirm delete" : "Delete")
+              : div(),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .child(
+                div()
+                  .id("proj-cancel")
+                  .px(8)
+                  .py(3)
+                  .rounded(5)
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(themeColors.muted)
+                  .hover((s) => s.bg(themeColors.hover).text_color(themeColors.foreground))
+                  .on_click((_e, cx) => this.closeProjectEditor(cx))
+                  .child("Cancel"),
+              )
+              .child(
+                div()
+                  .id("proj-save")
+                  .px(10)
+                  .py(3)
+                  .rounded(5)
+                  .text_size(11)
+                  .font_medium()
+                  .bg(canSave ? themeColors.accent : themeColors.raised)
+                  .text_color(canSave ? themeColors.background : themeColors.dim)
+                  .when(canSave, (el) => el.cursor_pointer())
+                  .on_click((_e, cx) => {
+                    if (canSave) this.saveProject(cx);
+                  })
+                  .child("Save"),
+              ),
+          ),
+      );
+  }
+
   // Build list children, adding machine headers once any remote machine is known.
-  grouped(themeColors, collapsed, allSpaces, allPanes, shownAddress) {
-    const rows = this.ordered(allSpaces, allPanes);
+  grouped(themeColors, collapsed, allSpaces, allPanes, shownAddress, allRows, resolved) {
     const colorMap = plainObject(shared("space.colors")) ?? {};
-    this.syncWorktrees(rows, themeColors, colorMap);
+    this.syncWorktrees(allRows, themeColors, colorMap);
+    const allowedSet = resolved?.spaceIds ? new Set(resolved.spaceIds) : null;
+    const rows = allowedSet
+      ? allRows
+          .filter((entry) => allowedSet.has(entry.w.id))
+          .map((entry) =>
+            entry.parent && !allowedSet.has(entry.parent.id)
+              ? { ...entry, tree: null, parent: null }
+              : entry,
+          )
+      : allRows;
     const leads = collapsed ? null : leadPanes(allPanes);
     const listed = collapsed
       ? null
@@ -1554,6 +2041,49 @@ export default class Spaces extends View {
         .text_size(12)
         .text_color(themeColors.dim)
         .child(collapsed ? "…" : "Loading…");
+
+    if (!rows.length && resolved && resolved.activeId !== "all" && !collapsed) {
+      const currentProj = resolved.config.items.find(
+        (p) => p.id === resolved.activeId,
+      );
+      return [
+        v_flex()
+          .id("proj-empty")
+          .flex_none()
+          .px(10)
+          .py(12)
+          .gap(8)
+          .items_start()
+          .child(
+            div()
+              .text_size(12)
+              .text_color(themeColors.dim)
+              .child(
+                resolved.activeId === "active"
+                  ? "No spaces with active agents right now."
+                  : `No spaces in "${resolved.activeName}" yet.`,
+              ),
+          )
+          .when(Boolean(currentProj), (el) =>
+            el.child(
+              div()
+                .id("proj-empty-edit")
+                .px(8)
+                .py(4)
+                .rounded(6)
+                .border_1()
+                .border_color(themeColors.border)
+                .bg(themeColors.raised)
+                .cursor_pointer()
+                .text_size(11.5)
+                .text_color(themeColors.foreground)
+                .hover((s) => s.bg(themeColors.hover))
+                .on_click((_e, cx) => this.openProjectEditor(currentProj, cx))
+                .child("+ Add spaces"),
+            ),
+          ),
+      ];
+    }
 
     if (!remote.length) {
       if (isLoading(null) && !rows.length) return [loadingRow(null)];
@@ -1836,12 +2366,24 @@ export default class Spaces extends View {
     const allPanes = panes();
     const shownAddress = collapsed ? null : focused()?.agent;
     syncSpaceColors(allSpaces);
+    const homeDir = typeof home === "function" ? home() || "" : "";
+    const allRows = this.ordered(allSpaces, allPanes);
+    const resolved = resolveProjects(
+      shared("projects.config"),
+      allRows,
+      allPanes,
+      this.activeProjectId(),
+      homeDir,
+    );
+    this.syncProjectsResolved(resolved.snapshot);
     const list = this.grouped(
       themeColors,
       collapsed,
       allSpaces,
       allPanes,
       shownAddress,
+      allRows,
+      resolved,
     );
 
     // Scroll the active space, tab, or subagent into view when a different item
@@ -1887,6 +2429,45 @@ export default class Spaces extends View {
               .on_click(() => run("space.new"))
               .child(svg("mods/workspace-chrome/plus.svg").size(14)),
           ),
+      )
+      .when(!collapsed, (el) =>
+        el.child(this.projectSwitcherBar(themeColors, resolved, allSpaces)),
+      )
+      .when(collapsed && resolved.config.items.length > 0, (el) =>
+        el.child(
+          railCell(
+            div()
+              .id("proj-rail-cycle")
+              .size(22)
+              .mb(4)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .cursor_pointer()
+              .hover((s) => s.bg(themeColors.hover))
+              .tooltip(
+                resolved.activeName
+                  ? `Project: ${resolved.activeName} (click to cycle)`
+                  : "Project: All (click to cycle)",
+              )
+              .on_click((_e, cx) => {
+                const cycle = ["all", ...resolved.config.items.map((p) => p.id)];
+                const idx = cycle.indexOf(resolved.activeId);
+                const next = cycle[(idx + 1) % cycle.length];
+                this.selectProject(next, resolved, allSpaces, cx);
+              })
+              .child(
+                div()
+                  .size(9)
+                  .rounded(99)
+                  .bg(resolved.activeColor ?? themeColors.dim),
+              ),
+          ),
+        ),
+      )
+      .when(!collapsed && Boolean(this.editingProject), (el) =>
+        el.child(this.projectEditorCard(themeColors, allRows, allPanes, homeDir)),
       )
       .child(
         v_flex()
