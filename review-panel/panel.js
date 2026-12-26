@@ -2091,6 +2091,13 @@ export class Panel {
 
   press(i, e, cx) {
     cx.stop_propagation();
+    const hadInline =
+      Boolean(this.pick) &&
+      !this.editing &&
+      !this.replying &&
+      this.anchor !== null &&
+      this.head !== null;
+    this.dragPrevHi = hadInline ? Math.max(this.anchor, this.head) : null;
     if (e.modifiers?.shift && this.anchor !== null) {
       this.head = i;
     } else {
@@ -2098,12 +2105,15 @@ export class Panel {
       this.head = i;
     }
     this.dragging = true;
+    this.dragMoved = false;
     this.select();
     cx.notify();
   }
 
   drag(i, cx) {
     if (!this.dragging || this.head === i) return;
+    this.dragMoved = true;
+    this.dragPrevHi = null;
     this.head = i;
     this.select();
     cx.notify();
@@ -2149,6 +2159,8 @@ export class Panel {
   release(cx) {
     if (!this.dragging) return;
     this.dragging = false;
+    this.dragMoved = false;
+    this.dragPrevHi = null;
     if (this.pick) {
       this.revealDraft = true;
       this.focus(this.draft);
@@ -2183,6 +2195,8 @@ export class Panel {
     this.hoveredBlock = null;
     this.mdSelection = null;
     this.dragging = false;
+    this.dragMoved = false;
+    this.dragPrevHi = null;
     this.copied = false;
     this.draft.set_value("");
     this.hasText = false;
@@ -4130,13 +4144,13 @@ export class Panel {
         }
       }
       for (const c of under.get(i) ?? []) push(c);
-      if (
-        this.pick &&
-        !this.editing &&
-        !this.replying &&
-        !this.dragging &&
-        i === hi
-      ) {
+      const showInlineAt =
+        this.pick && !this.editing && !this.replying
+          ? !this.dragging
+            ? i === hi
+            : !this.dragMoved && this.dragPrevHi === i
+          : false;
+      if (showInlineAt) {
         out.push(this.inlineComposerCard(this.pick, t, { width: boxWidth }));
         this.inlineDraftRendered = true;
         if (this.revealDraft) {
@@ -4942,21 +4956,32 @@ export class Panel {
             ),
         );
       })
-      .when(Boolean(this.blocks && !this.mdSelection && !writing && !showSubmit), (e) =>
-        e.child(
-          h_flex()
-            .flex_none()
-            .px(12)
-            .py(5)
-            .gap(8)
-            .items_center()
-            .border_t(1)
-            .border_color(t.border)
-            .bg(t.surface)
-            .text_size(11)
-            .text_color(t.dim)
-            .child("Highlight any text to comment"),
+      .when(
+        Boolean(
+          this.blocks &&
+            !this.mdSelection &&
+            !showSubmit &&
+            (!writing || this.inlineDraftRendered),
         ),
+        (e) =>
+          e.child(
+            h_flex()
+              .flex_none()
+              .px(12)
+              .py(5)
+              .gap(8)
+              .items_center()
+              .border_t(1)
+              .border_color(t.border)
+              .bg(t.surface)
+              .text_size(11)
+              .text_color(t.dim)
+              .child(
+                writing
+                  ? "⌘↵ saves comment · Esc cancels"
+                  : "Highlight any text to comment",
+              ),
+          ),
       )
       .when(Boolean(this.blocks && this.mdSelection && !this.mdSelection.localPosition && !writing), (e) => {
         const sel = this.mdSelection;
