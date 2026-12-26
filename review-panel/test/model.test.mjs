@@ -41,6 +41,11 @@ import {
   shortWhen,
   parseCommitLog,
   parseCommitFiles,
+  fileChangeSignature,
+  isFileViewed,
+  toggleFileViewed,
+  countViewedFiles,
+  pruneWorkingViewed,
   wrapParagraphBlock,
   bareFences,
   blockFor,
@@ -2485,4 +2490,34 @@ test("parseCommitFiles pairs name-status and numstat outputs", () => {
     { path: "src/app.js", status: "M", add: 5, del: 2, binary: false },
     { path: "old.png", status: "D", add: 0, del: 0, binary: true },
   ]);
+});
+
+test("per-file Viewed helpers track signatures, auto-uncheck on edits, and prune cleanly", () => {
+  const f1 = { path: "src/a.js", status: "M", add: 4, del: 1, binary: false };
+  const f2 = { path: "docs/b.md", status: "A", add: 20, del: 0, binary: false };
+  assert.equal(fileChangeSignature(f1), "M:4:1:0");
+
+  let m = {};
+  assert.equal(isFileViewed(m, f1), false);
+  m = toggleFileViewed(m, f1);
+  assert.equal(isFileViewed(m, f1), true);
+  assert.deepEqual(countViewedFiles([f1, f2], m), { viewed: 1, total: 2 });
+
+  // Editing f1 changes its diff signature and automatically unchecks Viewed.
+  const f1Edited = { ...f1, add: 6 };
+  assert.equal(isFileViewed(m, f1Edited), false);
+
+  // Commit files are tracked independently from working-tree files.
+  m = toggleFileViewed(m, f2, "abc1234");
+  assert.equal(isFileViewed(m, f2, "abc1234"), true);
+  assert.equal(isFileViewed(m, f2, null), false);
+
+  // Pruning drops stale working entries while preserving commit entries.
+  const pruned = pruneWorkingViewed(m, [f1Edited, f2]);
+  assert.equal(isFileViewed(pruned, f1), false);
+  assert.equal(isFileViewed(pruned, f2, "abc1234"), true);
+
+  // Toggling again unchecks cleanly.
+  const unchecked = toggleFileViewed(pruned, f2, "abc1234");
+  assert.equal(isFileViewed(unchecked, f2, "abc1234"), false);
 });

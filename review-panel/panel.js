@@ -84,6 +84,10 @@ import {
   parseUntrackedCounts,
   parseCommitLog,
   parseCommitFiles,
+  isFileViewed,
+  toggleFileViewed,
+  countViewedFiles,
+  pruneWorkingViewed,
   wrapParagraphBlock,
   bareFences,
   blockFor,
@@ -346,6 +350,8 @@ export class Panel {
     this.kept = new Map();
     // The folders that each tab had expanded in the file list, by tab id.
     this.trees = new Map();
+    // Per-repo map of reviewed/viewed diff signatures (`repoKey -> { [key]: sig }`).
+    this.viewedByRoot = new Map();
     this.loadViews();
     // The panel moved to another tab or folder, and the refresh has not yet
     // read the changed files that decide whether Changes can show the file.
@@ -530,6 +536,9 @@ export class Panel {
       const stored = JSON.parse(localStorage.getItem("review.views") ?? "null");
       if (Array.isArray(stored?.kept)) this.kept = new Map(stored.kept);
       if (Array.isArray(stored?.trees)) this.trees = new Map(stored.trees);
+      if (Array.isArray(stored?.viewed)) {
+        this.viewedByRoot = new Map(stored.viewed);
+      }
     } catch {
       // Ignore malformed saved state and start with nothing remembered.
     }
@@ -544,10 +553,45 @@ export class Panel {
     try {
       localStorage.setItem(
         "review.views",
-        JSON.stringify({ kept: [...this.kept], trees: [...this.trees] }),
+        JSON.stringify({
+          kept: [...this.kept],
+          trees: [...this.trees],
+          viewed: [...this.viewedByRoot],
+        }),
       );
     } catch {
       // Ignore storage write errors. The tabs still remember until a restart.
+    }
+  }
+
+  viewedRepoKey() {
+    return this.root ? `${this.on ?? ""}\0${this.root}` : null;
+  }
+
+  viewedMap() {
+    const key = this.viewedRepoKey();
+    return key ? (this.viewedByRoot.get(key) ?? {}) : {};
+  }
+
+  toggleChangeViewed(file, commitHash, cx) {
+    const key = this.viewedRepoKey();
+    if (!key || !file?.path) return;
+    const next = toggleFileViewed(this.viewedMap(), file, commitHash ?? null);
+    if (Object.keys(next).length) this.viewedByRoot.set(key, next);
+    else this.viewedByRoot.delete(key);
+    this.saveViews();
+    cx.notify();
+  }
+
+  pruneCurrentViewed() {
+    const key = this.viewedRepoKey();
+    if (!key || !this.viewedByRoot.has(key)) return;
+    const prev = this.viewedByRoot.get(key);
+    const next = pruneWorkingViewed(prev, this.files);
+    if (JSON.stringify(prev) !== JSON.stringify(next)) {
+      if (Object.keys(next).length) this.viewedByRoot.set(key, next);
+      else this.viewedByRoot.delete(key);
+      this.saveViews();
     }
   }
 
@@ -1007,6 +1051,7 @@ export class Panel {
     if (!this.current(context) || root !== this.root) return;
     this.hasHead = head.code === 0;
     this.files = files;
+    this.pruneCurrentViewed();
     this.commits = commits;
     this.hasMoreCommits = hasMoreCommits;
     this.limited = found.length > CHANGED;
@@ -2486,7 +2531,12 @@ export class Panel {
 
   // ---------------------------------------------------------------- drawing
 
-  renderFileChangeRow(f, t, badge, { idPrefix, active, onClick }) {
+  renderFileChangeRow(
+    f,
+    t,
+    badge,
+    { idPrefix, active, onClick, viewed = false, onToggleViewed = null },
+  ) {
     const parts = f.path.split("/");
     const name = parts.pop();
     const statusColor =
@@ -2513,12 +2563,14 @@ export class Panel {
           .flex_none()
           .text_size(11)
           .text_color(statusColor)
+          .when(viewed, (e) => e.opacity(0.6))
           .child(f.status),
       )
       .child(
         h_flex()
           .flex_1()
           .min_w(0)
+          .when(viewed, (e) => e.opacity(0.6))
           .child(
             div()
               .text_color(t.dim)
@@ -2529,15 +2581,55 @@ export class Panel {
       )
       .when(f.add > 0, (e) =>
         e.child(
-          div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`),
+          div()
+            .flex_none()
+            .text_size(11)
+            .text_color(t.ansi2)
+            .when(viewed, (el) => el.opacity(0.6))
+            .child(`+${f.add}`),
         ),
       )
       .when(f.del > 0, (e) =>
         e.child(
-          div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`),
+          div()
+            .flex_none()
+            .text_size(11)
+            .text_color(t.ansi1)
+            .when(viewed, (el) => el.opacity(0.6))
+            .child(`−${f.del}`),
         ),
       )
-      .when(Boolean(badge?.has(f.path)), (e) => e.child(badge.draw(f.path)));
+      .when(Boolean(badge?.has(f.path)), (e) => e.child(badge.draw(f.path)))
+      .when(Boolean(onToggleViewed), (e) =>
+        e.child(
+          div()
+            .id(`viewed-${idPrefix}-${f.path}`)
+            .w(16)
+            .h(16)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .border_1()
+            .border_color(viewed ? t.ansi2 : t.border)
+            .when(viewed, (el) => el.bg(t.ansi2 + "24"))
+            .text_size(10.5)
+            .text_color(viewed ? t.ansi2 : t.dim)
+            .hover((s) =>
+              s
+                .border_color(viewed ? t.ansi2 : t.muted)
+                .text_color(viewed ? t.ansi2 : t.foreground),
+            )
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              onToggleViewed(cx);
+            })
+            .child(viewed ? "✓" : ""),
+        ),
+      );
   }
 
   changeRows(t, badge, mono) {
@@ -2643,6 +2735,7 @@ export class Panel {
             .child("No file changes in this commit"),
         );
       } else {
+        const viewedMap = this.viewedMap();
         for (const f of c.files) {
           out.push(
             this.renderFileChangeRow(f, t, null, {
@@ -2650,6 +2743,8 @@ export class Panel {
               active:
                 this.open?.commit === c.hash && this.open?.path === f.path,
               onClick: (cx) => this.openCommitFile(f, cx),
+              viewed: isFileViewed(viewedMap, f, c.hash),
+              onToggleViewed: (cx) => this.toggleChangeViewed(f, c.hash, cx),
             }),
           );
         }
@@ -2663,6 +2758,10 @@ export class Panel {
 
     const workAdd = this.files.reduce((n, f) => n + f.add, 0);
     const workDel = this.files.reduce((n, f) => n + f.del, 0);
+    const viewedMap = this.viewedMap();
+    const workViewed = countViewedFiles(this.files, viewedMap, null);
+    const allWorkViewed =
+      workViewed.total > 0 && workViewed.viewed === workViewed.total;
 
     // Section 1: Working tree changes
     out.push(
@@ -2702,8 +2801,14 @@ export class Panel {
             .flex_1()
             .min_w(0)
             .text_size(11)
-            .text_color(t.dim)
-            .child(this.files.length ? `${this.files.length}` : "clean"),
+            .text_color(allWorkViewed ? t.ansi2 : t.dim)
+            .child(
+              !this.files.length
+                ? "clean"
+                : workViewed.viewed > 0
+                  ? `${allWorkViewed ? "✓ " : ""}${workViewed.viewed}/${workViewed.total} viewed`
+                  : `${this.files.length}`,
+            ),
         )
         .when(workAdd > 0, (e) =>
           e.child(
@@ -2735,6 +2840,8 @@ export class Panel {
               idPrefix: "change",
               active: !this.open?.commit && this.open?.path === f.path,
               onClick: (cx) => this.toggleFile(f.path, "changes", cx),
+              viewed: isFileViewed(viewedMap, f, null),
+              onToggleViewed: (cx) => this.toggleChangeViewed(f, null, cx),
             }),
           );
         }
@@ -3322,6 +3429,67 @@ export class Panel {
     ).split("\n")[0];
     const activeBorder = isEditing || isReplying ? t.accent : t.border;
     if (isEditing || isReplying) this.inlineDraftRendered = true;
+
+    if (folded) {
+      return h_flex()
+        .id(`c-${c.id}`)
+        .flex_none()
+        .when(Boolean(this.blocks), (e) => e.w_full())
+        .when(!this.blocks, (e) => e.w(width).ml(58))
+        .h(28)
+        .my(3)
+        .px(9)
+        .gap(7)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface ?? t.raised)
+        .text_size(11)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.unfolded.add(c.id);
+          cx.notify();
+        })
+        .child(div().flex_none().text_color(t.ansi2).child("✓"))
+        .child(
+          div()
+            .flex_none()
+            .text_color(t.dim)
+            .child(`Resolved · ${c.id} · ${lines(c)}`),
+        )
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_color(t.muted)
+            .child(summary),
+        )
+        .child(
+          div()
+            .id(`fold-${c.id}`)
+            .flex_none()
+            .text_color(t.dim)
+            .hover((s) => s.text_color(t.foreground))
+            .child("Show"),
+        )
+        .child(
+          div()
+            .id(`reopen-${c.id}`)
+            .flex_none()
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover((s) => s.text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.reopen(c, cx);
+            })
+            .child("Reopen"),
+        );
+    }
 
     return v_flex()
       .id(`c-${c.id}`)
@@ -4610,20 +4778,39 @@ export class Panel {
         ),
       )
       .child(div().flex_none().font_semibold().child(title))
-      .when(!this.open && externalBar && this.mode === "changes", (e) =>
-        e.child(
-          div()
-            .flex_none()
-            .px(5)
-            .py(1)
-            .rounded(4)
-            .border_1()
-            .border_color(t.border)
-            .text_size(10)
-            .text_color(t.muted)
-            .child(`${statFiles.length} ${statFiles.length === 1 ? "file" : "files"}`),
-        ),
-      )
+      .when(!this.open && externalBar && this.mode === "changes", (e) => {
+        const commitHash = this.selectedCommit?.hash ?? null;
+        const vc = countViewedFiles(statFiles, this.viewedMap(), commitHash);
+        const allDone = vc.total > 0 && vc.viewed === vc.total;
+        return e
+          .child(
+            div()
+              .flex_none()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .border_1()
+              .border_color(t.border)
+              .text_size(10)
+              .text_color(t.muted)
+              .child(`${statFiles.length} ${statFiles.length === 1 ? "file" : "files"}`),
+          )
+          .when(vc.viewed > 0, (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .border_1()
+                .border_color(allDone ? t.ansi2 : t.border)
+                .when(allDone, (b) => b.bg(t.ansi2 + "18"))
+                .text_size(10)
+                .text_color(allDone ? t.ansi2 : t.muted)
+                .child(`${allDone ? "✓ " : ""}${vc.viewed}/${vc.total} viewed`),
+            ),
+          );
+      })
       .when(
         !this.open && externalBar && this.mode === "comments" && live.length > 0,
         (e) =>
@@ -4754,6 +4941,41 @@ export class Panel {
             ),
         ),
       )
+      .when(Boolean(this.open && this.open.view === "changes"), (e) => {
+        const commitHash = this.open.commit ?? null;
+        const list = commitHash
+          ? (this.selectedCommit?.files ?? [])
+          : this.files;
+        const fileRec = list.find((f) => f.path === this.open.path);
+        if (!fileRec) return e;
+        const viewed = isFileViewed(this.viewedMap(), fileRec, commitHash);
+        return e.child(
+          h_flex()
+            .id("open-file-viewed")
+            .h(26)
+            .px(8)
+            .gap(5)
+            .flex_none()
+            .items_center()
+            .rounded(7)
+            .border_1()
+            .border_color(viewed ? t.ansi2 : t.border)
+            .when(viewed, (el) => el.bg(t.ansi2 + "1c"))
+            .text_size(11.5)
+            .cursor_pointer()
+            .text_color(viewed ? t.ansi2 : t.muted)
+            .hover((s) =>
+              s
+                .bg(viewed ? t.ansi2 + "28" : t.hover)
+                .text_color(viewed ? t.ansi2 : t.foreground),
+            )
+            .on_click((_e, cx) =>
+              this.toggleChangeViewed(fileRec, commitHash, cx),
+            )
+            .child(viewed ? "✓" : "☐")
+            .child("Viewed"),
+        );
+      })
       .when(canFormatMd, (e) =>
         e.child(
           div()

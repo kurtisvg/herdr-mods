@@ -3789,3 +3789,66 @@ export function wrapSpans(spans, maxCols) {
   }
   return lines;
 }
+
+// ---------------------------------------------------------------- per-file viewed state
+
+export function fileChangeSignature(file) {
+  if (!file) return "";
+  return `${file.status ?? ""}:${file.add ?? 0}:${file.del ?? 0}:${file.binary ? 1 : 0}`;
+}
+
+export function viewedFileKey(path, commitHash = null) {
+  return commitHash ? `c\0${commitHash}\0${path}` : `w\0${path}`;
+}
+
+export function isFileViewed(viewedMap, file, commitHash = null) {
+  if (!viewedMap || !file?.path) return false;
+  const key = viewedFileKey(file.path, commitHash);
+  const sig = commitHash ? "1" : fileChangeSignature(file);
+  return (
+    Object.prototype.hasOwnProperty.call(viewedMap, key) &&
+    viewedMap[key] === sig
+  );
+}
+
+export function toggleFileViewed(viewedMap, file, commitHash = null) {
+  const next = { ...(viewedMap ?? {}) };
+  if (!file?.path) return next;
+  const key = viewedFileKey(file.path, commitHash);
+  const sig = commitHash ? "1" : fileChangeSignature(file);
+  if (
+    Object.prototype.hasOwnProperty.call(next, key) &&
+    next[key] === sig
+  ) {
+    delete next[key];
+  } else {
+    next[key] = sig;
+  }
+  return next;
+}
+
+export function countViewedFiles(files, viewedMap, commitHash = null) {
+  const list = Array.isArray(files) ? files : [];
+  let viewed = 0;
+  for (const f of list) {
+    if (isFileViewed(viewedMap, f, commitHash)) viewed += 1;
+  }
+  return { viewed, total: list.length };
+}
+
+export function pruneWorkingViewed(viewedMap, files) {
+  if (!viewedMap) return {};
+  const live = new Map();
+  for (const f of files ?? []) {
+    if (f?.path) live.set(viewedFileKey(f.path, null), fileChangeSignature(f));
+  }
+  const next = {};
+  for (const [k, v] of Object.entries(viewedMap)) {
+    if (k.startsWith("w\0")) {
+      if (live.get(k) === v) next[k] = v;
+    } else {
+      next[k] = v;
+    }
+  }
+  return next;
+}
