@@ -46,6 +46,7 @@ import {
   setShared,
   checking,
   openOverlay,
+  closeOverlay,
 } from "herdr";
 import {
   untab,
@@ -369,7 +370,27 @@ export class Panel {
     this.viewedByRoot = new Map();
     // Diff layout preference: "unified" (merged) or "split" (side-by-side).
     this.diffLayout = "unified";
+    this.viewsSnapshot = null;
+    const initCfg = props() ?? {};
+    this.expanded = Boolean(initCfg.expanded);
+    this.pendingInitialOpen = initCfg.initialOpen ? { ...initCfg.initialOpen } : null;
     this.loadViews();
+    if (this.expanded) {
+      if (MODES.includes(initCfg.initialMode)) this.mode = initCfg.initialMode;
+      if (typeof initCfg.initialRaw === "boolean") this.raw = initCfg.initialRaw;
+      if (typeof initCfg.initialFileMode === "string") {
+        this.fileMode = initCfg.initialFileMode;
+      }
+      if (
+        initCfg.initialDiffLayout === "split" ||
+        initCfg.initialDiffLayout === "unified"
+      ) {
+        this.diffLayout = initCfg.initialDiffLayout;
+      }
+      if (initCfg.initialCommit) {
+        this.selectedCommit = { ...initCfg.initialCommit };
+      }
+    }
     // The panel moved to another tab or folder, and the refresh has not yet
     // read the changed files that decide whether Changes can show the file.
     this.returning = false;
@@ -550,7 +571,9 @@ export class Panel {
   // Reads the open file and the expanded folders that each tab saved.
   loadViews() {
     try {
-      const stored = JSON.parse(localStorage.getItem("review.views") ?? "null");
+      const raw = localStorage.getItem("review.views");
+      this.viewsSnapshot = raw;
+      const stored = JSON.parse(raw ?? "null");
       if (Array.isArray(stored?.kept)) this.kept = new Map(stored.kept);
       if (Array.isArray(stored?.trees)) this.trees = new Map(stored.trees);
       if (Array.isArray(stored?.viewed)) {
@@ -564,22 +587,40 @@ export class Panel {
     }
   }
 
+  syncExternalViews() {
+    const raw = localStorage.getItem("review.views");
+    if (raw === this.viewsSnapshot) return;
+    this.viewsSnapshot = raw;
+    try {
+      const stored = JSON.parse(raw ?? "null");
+      if (Array.isArray(stored?.viewed)) {
+        this.viewedByRoot = new Map(stored.viewed);
+      }
+      if (stored?.diffLayout === "split" || stored?.diffLayout === "unified") {
+        this.diffLayout = stored.diffLayout;
+      }
+    } catch {
+      // Ignore malformed external snapshot.
+    }
+  }
+
   // Records what the current tab shows, then saves every tab's open file and
   // expanded folders so that they survive a restart.
   saveViews() {
-    this.keepFile();
-    this.keepTree();
+    if (!this.expanded) {
+      this.keepFile();
+      this.keepTree();
+    }
     if (checking()) return;
     try {
-      localStorage.setItem(
-        "review.views",
-        JSON.stringify({
-          kept: [...this.kept],
-          trees: [...this.trees],
-          viewed: [...this.viewedByRoot],
-          diffLayout: this.diffLayout,
-        }),
-      );
+      const encoded = JSON.stringify({
+        kept: [...this.kept],
+        trees: [...this.trees],
+        viewed: [...this.viewedByRoot],
+        diffLayout: this.diffLayout,
+      });
+      this.viewsSnapshot = encoded;
+      localStorage.setItem("review.views", encoded);
     } catch {
       // Ignore storage write errors. The tabs still remember until a restart.
     }
@@ -824,7 +865,16 @@ export class Panel {
         if (!root) return;
         if (repo) await this.loadChanges(context);
         if (!this.current(context)) return;
-        if (this.returning) {
+        if (this.pendingInitialOpen) {
+          const target = this.pendingInitialOpen;
+          this.pendingInitialOpen = null;
+          this.returning = false;
+          this.open = { ...target };
+          this.start = 0;
+          this.ready = false;
+          this.loadSeq += 1;
+          await this.load(context);
+        } else if (this.returning) {
           this.returning = false;
           this.recall();
         }
@@ -3710,6 +3760,28 @@ export class Panel {
     });
   }
 
+  openExpanded() {
+    if (!this.open) return;
+    this.saveViews();
+    openOverlay({
+      mod: "review-panel",
+      kind: "dialog",
+      key: "review-panel-expanded",
+      width: 0.94,
+      height: 0.88,
+      props: {
+        bare: true,
+        expanded: true,
+        initialOpen: { ...this.open },
+        initialMode: this.mode,
+        initialRaw: this.raw,
+        initialFileMode: this.fileMode,
+        initialDiffLayout: this.diffLayout,
+        initialCommit: this.selectedCommit ? { ...this.selectedCommit } : null,
+      },
+    });
+  }
+
   // The markdown text that a block shows, with the key of its text view. Every
   // render draws all blocks on the page, and hovering a block renders again.
   // A block does not change after it is built, so its text is prepared once.
@@ -4750,8 +4822,9 @@ export class Panel {
 
   render(cx) {
     this.syncExternalSets();
+    this.syncExternalViews();
     const wanted = shared("review-panel.mode");
-    if (wanted !== this.seenMode) {
+    if (!this.expanded && wanted !== this.seenMode) {
       this.seenMode = wanted;
       if (MODES.includes(wanted) && wanted !== this.mode) {
         if (this.open) this.shut();
@@ -5171,10 +5244,10 @@ export class Panel {
             .child(this.copied ? "Copied" : "Copy"),
         ),
       )
-      .when(openMd && !this.notice && !this.open?.commit, (e) =>
+      .when(Boolean(this.open) && !this.expanded, (e) =>
         e.child(
           div()
-            .id("md-reader")
+            .id("review-expand")
             .h(26)
             .px(8)
             .flex_none()
@@ -5186,9 +5259,10 @@ export class Panel {
             .text_size(11.5)
             .cursor_pointer()
             .text_color(t.muted)
+            .tooltip("Expand panel")
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .on_click(() => this.openReader())
-            .child("⤢ Reader"),
+            .on_click(() => this.openExpanded())
+            .child((this.size?.width ?? 0) >= 460 ? "⤢ Expand" : "⤢"),
         ),
       )
       .when(openChangesMd, (e) =>
@@ -5333,6 +5407,27 @@ export class Panel {
               ),
             ),
         ),
+      )
+      .when(this.expanded, (e) =>
+        e.child(
+          div()
+            .id("review-collapse")
+            .h(26)
+            .px(9)
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(7)
+            .border_1()
+            .border_color(t.border)
+            .text_size(11.5)
+            .cursor_pointer()
+            .text_color(t.muted)
+            .tooltip("Close expanded panel (Esc)")
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click(() => closeOverlay(props().overlay))
+            .child("✕ Close"),
+        ),
       );
 
     const bare = Boolean(props()?.bare);
@@ -5385,6 +5480,9 @@ export class Panel {
           return;
         }
         if (key === "escape") {
+          const hadActive = Boolean(
+            writing || this.typingCommit || this.confirmDeleteAll || this.mdSelection,
+          );
           if (writing) this.cancel();
           this.typingCommit = false;
           this.confirmDeleteAll = null;
@@ -5393,6 +5491,11 @@ export class Panel {
             try {
               globalThis.window?.getSelection?.()?.removeAllRanges?.();
             } catch {}
+          }
+          if (!hadActive && this.expanded && props()?.overlay) {
+            closeOverlay(props().overlay);
+            cx.stop_propagation();
+            return;
           }
           this.focus(this.handle);
           cx.stop_propagation();
