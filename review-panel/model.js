@@ -67,8 +67,7 @@ export function diffRows(lines) {
     if (kind === "-") return { kind, n: old++, text };
     if (kind === "+") return { kind, n: next++, text };
     if (kind === " ") {
-      old++;
-      return { kind, n: next++, text };
+      return { kind, n: next++, oldN: old++, text };
     }
     return { kind: "", text: line };
   });
@@ -3769,7 +3768,7 @@ export function wrapSpans(spans, maxCols) {
   for (let remaining of lengths) {
     const line = [];
     while (remaining > 0 && spanIndex < spans.length) {
-      const [text, kind] = spans[spanIndex];
+      const [text, kind, mark] = spans[spanIndex];
       const available = text.length - offset;
       if (available <= 0) {
         spanIndex += 1;
@@ -3777,7 +3776,8 @@ export function wrapSpans(spans, maxCols) {
         continue;
       }
       const take = Math.min(remaining, available);
-      line.push([text.slice(offset, offset + take), kind]);
+      const slice = text.slice(offset, offset + take);
+      line.push(mark ? [slice, kind, mark] : [slice, kind]);
       offset += take;
       remaining -= take;
       if (offset === text.length) {
@@ -3788,6 +3788,127 @@ export function wrapSpans(spans, maxCols) {
     lines.push(line);
   }
   return lines;
+}
+
+// ---------------------------------------------------------------- side-by-side split diff
+
+// Groups a slice `[start, end)` of unified `diffRows` into aligned side-by-side
+// visual entries: full-width hunk/meta rows and paired left/right code rows.
+// Contiguous `-` runs immediately followed by `+` runs pair index-by-index so
+// modified blocks line up horizontally just like GitHub's Split diff view.
+export function buildSplitDiffPairs(rows, start = 0, end = rows.length) {
+  const out = [];
+  const lo = Math.max(0, start);
+  const hi = Math.min(rows.length, end);
+  let i = lo;
+  while (i < hi) {
+    const row = rows[i];
+    if (row.kind === "@") {
+      out.push({ kind: "hunk", index: i, row });
+      i += 1;
+      continue;
+    }
+    if (!isLine(row)) {
+      out.push({ kind: "meta", index: i, row });
+      i += 1;
+      continue;
+    }
+    if (row.kind === " ") {
+      out.push({
+        kind: "pair",
+        left: { index: i, row },
+        right: { index: i, row },
+      });
+      i += 1;
+      continue;
+    }
+    if (row.kind === "-") {
+      const dels = [];
+      while (i < hi && rows[i].kind === "-") {
+        dels.push({ index: i, row: rows[i] });
+        i += 1;
+      }
+      const adds = [];
+      while (i < hi && rows[i].kind === "+") {
+        adds.push({ index: i, row: rows[i] });
+        i += 1;
+      }
+      const count = Math.max(dels.length, adds.length);
+      for (let k = 0; k < count; k++) {
+        out.push({
+          kind: "pair",
+          left: dels[k] ?? null,
+          right: adds[k] ?? null,
+        });
+      }
+      continue;
+    }
+    if (row.kind === "+") {
+      out.push({
+        kind: "pair",
+        left: null,
+        right: { index: i, row },
+      });
+      i += 1;
+      continue;
+    }
+    out.push({ kind: "meta", index: i, row });
+    i += 1;
+  }
+  return out;
+}
+
+// Finds the changed `[start, end)` substring bounds in a paired removed/added
+// line using longest common prefix and suffix. Returns `null` when the lines
+// share no meaningful common prefix/suffix (avoiding full-line noise).
+export function intralineDiffBounds(leftText, rightText) {
+  if (
+    typeof leftText !== "string" ||
+    typeof rightText !== "string" ||
+    leftText === rightText
+  ) {
+    return null;
+  }
+  const minLen = Math.min(leftText.length, rightText.length);
+  let prefix = 0;
+  while (prefix < minLen && leftText.charCodeAt(prefix) === rightText.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    leftText.charCodeAt(leftText.length - 1 - suffix) ===
+      rightText.charCodeAt(rightText.length - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  if (prefix + suffix === 0) return null;
+  return {
+    left: [prefix, leftText.length - suffix],
+    right: [prefix, rightText.length - suffix],
+  };
+}
+
+// Splits token spans `[text, kind]` along `[start, end)` and attaches `mark`
+// (`"del"` | `"add"`) to the overlapping portion so syntax colors stay intact.
+export function highlightSpanRange(spans, start, end, mark) {
+  if (!mark || end <= start) return spans;
+  const out = [];
+  let pos = 0;
+  for (const [text, kind] of spans) {
+    const segEnd = pos + text.length;
+    if (segEnd <= start || pos >= end) {
+      out.push([text, kind]);
+    } else {
+      const lo = Math.max(pos, start) - pos;
+      const hi = Math.min(segEnd, end) - pos;
+      if (lo > 0) out.push([text.slice(0, lo), kind]);
+      if (hi > lo) out.push([text.slice(lo, hi), kind, mark]);
+      if (hi < text.length) out.push([text.slice(hi), kind]);
+    }
+    pos = segEnd;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- per-file viewed state

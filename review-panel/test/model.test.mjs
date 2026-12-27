@@ -42,6 +42,9 @@ import {
   parseCommitLog,
   parseCommitFiles,
   fileChangeSignature,
+  buildSplitDiffPairs,
+  intralineDiffBounds,
+  highlightSpanRange,
   isFileViewed,
   toggleFileViewed,
   countViewedFiles,
@@ -2490,6 +2493,78 @@ test("parseCommitFiles pairs name-status and numstat outputs", () => {
     { path: "src/app.js", status: "M", add: 5, del: 2, binary: false },
     { path: "old.png", status: "D", add: 0, del: 0, binary: true },
   ]);
+});
+
+test("buildSplitDiffPairs aligns context, pairs -/+ blocks, and tracks old/new line numbers", () => {
+  const rows = diffRows([
+    "@@ -10,4 +20,5 @@",
+    " keep1",
+    "-oldA",
+    "-oldB",
+    "+newA",
+    "+newB",
+    "+newC",
+    " keep2",
+    "+onlyAdd",
+    "-onlyDel",
+  ]);
+  assert.equal(rows[1].oldN, 10);
+  assert.equal(rows[1].n, 20);
+  assert.equal(rows[7].oldN, 13);
+  assert.equal(rows[7].n, 24);
+
+  const pairs = buildSplitDiffPairs(rows);
+  assert.equal(pairs.length, 8);
+  assert.equal(pairs[0].kind, "hunk");
+  // Context line appears on both sides with matching row index
+  assert.equal(pairs[1].kind, "pair");
+  assert.equal(pairs[1].left.index, 1);
+  assert.equal(pairs[1].right.index, 1);
+  // 2 removed paired with 3 added -> 3 pair rows, last has null left
+  assert.equal(pairs[2].left.row.text, "oldA");
+  assert.equal(pairs[2].right.row.text, "newA");
+  assert.equal(pairs[3].left.row.text, "oldB");
+  assert.equal(pairs[3].right.row.text, "newB");
+  assert.equal(pairs[4].left, null);
+  assert.equal(pairs[4].right.row.text, "newC");
+  // Trailing context + pure add + pure del
+  assert.equal(pairs[5].left.row.text, "keep2");
+  assert.equal(pairs[5].right.row.text, "keep2");
+  assert.equal(pairs[6].left, null);
+  assert.equal(pairs[6].right.row.text, "onlyAdd");
+  assert.equal(pairs[7].left.row.text, "onlyDel");
+  assert.equal(pairs[7].right, null);
+});
+
+test("intralineDiffBounds and highlightSpanRange preserve syntax colors across wrapped lines", () => {
+  const bounds = intralineDiffBounds("const foo = 1;", "const bar = 1;");
+  assert.deepEqual(bounds, { left: [6, 9], right: [6, 9] });
+  assert.equal(intralineDiffBounds("abc", "xyz"), null);
+  assert.equal(intralineDiffBounds("same", "same"), null);
+
+  const spans = [
+    ["const", "keyword"],
+    [" ", null],
+    ["foo", null],
+    [" = ", null],
+    ["1", "number"],
+    [";", null],
+  ];
+  const marked = highlightSpanRange(spans, bounds.left[0], bounds.left[1], "del");
+  assert.deepEqual(marked, [
+    ["const", "keyword"],
+    [" ", null],
+    ["foo", null, "del"],
+    [" = ", null],
+    ["1", "number"],
+    [";", null],
+  ]);
+  const wrapped = wrapSpans(marked, 8);
+  assert.equal(
+    wrapped.flat().some((s) => s[0] === "fo" && s[2] === "del") ||
+      wrapped.flat().some((s) => s[2] === "del"),
+    true,
+  );
 });
 
 test("per-file Viewed helpers track signatures, auto-uncheck on edits, and prune cleanly", () => {

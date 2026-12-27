@@ -84,6 +84,9 @@ import {
   parseUntrackedCounts,
   parseCommitLog,
   parseCommitFiles,
+  buildSplitDiffPairs,
+  intralineDiffBounds,
+  highlightSpanRange,
   isFileViewed,
   toggleFileViewed,
   countViewedFiles,
@@ -364,6 +367,8 @@ export class Panel {
     this.trees = new Map();
     // Per-repo map of reviewed/viewed diff signatures (`repoKey -> { [key]: sig }`).
     this.viewedByRoot = new Map();
+    // Diff layout preference: "unified" (merged) or "split" (side-by-side).
+    this.diffLayout = "unified";
     this.loadViews();
     // The panel moved to another tab or folder, and the refresh has not yet
     // read the changed files that decide whether Changes can show the file.
@@ -551,6 +556,9 @@ export class Panel {
       if (Array.isArray(stored?.viewed)) {
         this.viewedByRoot = new Map(stored.viewed);
       }
+      if (stored?.diffLayout === "split" || stored?.diffLayout === "unified") {
+        this.diffLayout = stored.diffLayout;
+      }
     } catch {
       // Ignore malformed saved state and start with nothing remembered.
     }
@@ -569,6 +577,7 @@ export class Panel {
           kept: [...this.kept],
           trees: [...this.trees],
           viewed: [...this.viewedByRoot],
+          diffLayout: this.diffLayout,
         }),
       );
     } catch {
@@ -583,6 +592,14 @@ export class Panel {
   viewedMap() {
     const key = this.viewedRepoKey();
     return key ? (this.viewedByRoot.get(key) ?? {}) : {};
+  }
+
+  setDiffLayout(layout, cx) {
+    const next = layout === "split" ? "split" : "unified";
+    if (this.diffLayout === next) return;
+    this.diffLayout = next;
+    this.saveViews();
+    cx.notify();
   }
 
   toggleChangeViewed(file, commitHash, cx) {
@@ -4226,10 +4243,14 @@ export class Panel {
           cx.notify();
         })
         .child(label);
-    const spanEl = ([text, kind]) =>
-      kind
+    const spanEl = ([text, kind, mark]) => {
+      const el = kind
         ? div().flex_none().text_color(palette[kind]).child(text)
         : div().flex_none().child(text);
+      if (mark === "del") return el.bg(t.ansi1 + "38").rounded(2);
+      if (mark === "add") return el.bg(t.ansi2 + "38").rounded(2);
+      return el;
+    };
 
     if (this.notice) {
       out.push(div().flex_none().px(12).py(8).text_color(t.dim).child(this.notice));
@@ -4247,6 +4268,241 @@ export class Panel {
           Math.max(0, this.start - PAGE),
         ),
       );
+    }
+    if (isDiff && this.diffLayout === "split") {
+      const panelW = Math.max(640, this.size?.width ?? 760);
+      const splitMinW = (this.size?.width ?? 760) < 640 ? 640 : null;
+      const halfCodeW = Math.max(80, panelW / 2 - 66);
+      const splitMaxCols = Math.max(16, Math.floor(halfCodeW / CODE_CHAR_WIDTH));
+      const pairs = buildSplitDiffPairs(this.rows, this.start, end);
+
+      const renderSideCell = (side, entry, intraBounds, pairIdx) => {
+        const isLeft = side === "l";
+        if (!entry) {
+          return h_flex()
+            .flex_1()
+            .min_w(0)
+            .min_h("18.6px")
+            .items_stretch()
+            .bg(t.raised)
+            .when(isLeft, (e) => e.border_r(1).border_color(t.border))
+            .child(
+              div()
+                .w(40)
+                .flex_none()
+                .border_r(1)
+                .border_color(t.border),
+            );
+        }
+        const { index: i, row } = entry;
+        const picked = i >= lo && i <= hi;
+        const lineNum = isLeft && row.kind === " " ? (row.oldN ?? row.n) : row.n;
+        const spans = row.spans;
+        const hasColor = Boolean(spans && (spans.length > 1 || spans[0][1]));
+        const colored = Boolean(hasColor && budget >= spans.length);
+        if (colored) budget -= spans.length;
+        const baseSpans = colored ? spans : [[row.show, null]];
+        const mark = isLeft ? "del" : "add";
+        const markedSpans = intraBounds
+          ? highlightSpanRange(baseSpans, intraBounds[0], intraBounds[1], mark)
+          : baseSpans;
+        const wrapped = wrapSpans(markedSpans, splitMaxCols);
+        const signColor =
+          row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim;
+        const gutter = div()
+          .id(`gutter-${side}-${pairIdx}-${i}`)
+          .relative()
+          .w(40)
+          .pl(4)
+          .pr(6)
+          .flex_none()
+          .border_r(1)
+          .border_color(t.border)
+          .cursor_pointer()
+          .on_mouse_down("left", (e, cx) => this.press(i, e, cx))
+          .child(
+            div()
+              .id(`gutter-num-${side}-${pairIdx}-${i}`)
+              .w_full()
+              .text_right()
+              .text_color(under.has(i) || picked ? t.accent : t.dim)
+              .opacity(under.has(i) || picked ? 1 : 0.72)
+              .child(String(lineNum)),
+          )
+          .when(!this.dragging, (e) =>
+            e.child(
+              div()
+                .id(`gutter-add-${side}-${pairIdx}-${i}`)
+                .absolute()
+                .top(0)
+                .left(0)
+                .right(0)
+                .h("18.6px")
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                  div()
+                    .w(15)
+                    .h(15)
+                    .rounded(4)
+                    .bg(t.accent)
+                    .text_color(t.accent_foreground)
+                    .text_size(11.5)
+                    .line_height("15px")
+                    .font_medium()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child("+"),
+                ),
+            ),
+          );
+
+        return h_flex()
+          .id(`line-${side}-${pairIdx}-${i}`)
+          .flex_1()
+          .min_w(0)
+          .min_h("18.6px")
+          .line_height("18.6px")
+          .items_stretch()
+          .pr(10)
+          .font_family(mono)
+          .when(isLeft, (e) => e.border_r(1).border_color(t.border))
+          .when(picked, (e) => e.bg(t.selected))
+          .when(!picked && row.kind === "+", (e) => e.bg(t.ansi2 + "18"))
+          .when(!picked && row.kind === "-", (e) => e.bg(t.ansi1 + "18"))
+          .when(!picked, (e) => e.hover((s) => s.bg(t.hover)))
+          .on_mouse_move((_e, cx) => this.drag(i, cx))
+          .child(gutter)
+          .child(
+            div()
+              .id(`diff-sign-${side}-${pairIdx}-${i}`)
+              .w(16)
+              .pl(6)
+              .flex_none()
+              .text_color(signColor)
+              .child(row.kind === " " ? "" : row.kind),
+          )
+          .child(
+            v_flex()
+              .id(`code-text-${side}-${pairIdx}-${i}`)
+              .flex_1()
+              .min_w(0)
+              .cursor_text()
+              .children(
+                wrapped.map((lineSpans) =>
+                  h_flex()
+                    .h("18.6px")
+                    .line_height("18.6px")
+                    .whitespace_nowrap()
+                    .children(
+                      lineSpans.length
+                        ? lineSpans.map(spanEl)
+                        : [div().flex_none().child(" ")],
+                    ),
+                ),
+              ),
+          );
+      };
+
+      for (let p = 0; p < pairs.length; p++) {
+        const item = pairs[p];
+        if (item.kind === "hunk") {
+          out.push(
+            div()
+              .w_full()
+              .when(Boolean(splitMinW), (e) => e.min_w(splitMinW))
+              .min_h("18.6px")
+              .line_height("18.6px")
+              .flex_none()
+              .px(12)
+              .whitespace_nowrap()
+              .font_family(mono)
+              .bg(t.raised)
+              .text_color(t.dim)
+              .child(item.row.show),
+          );
+          continue;
+        }
+        if (item.kind === "meta") {
+          out.push(
+            div()
+              .w_full()
+              .when(Boolean(splitMinW), (e) => e.min_w(splitMinW))
+              .min_h("18.6px")
+              .line_height("18.6px")
+              .flex_none()
+              .px(12)
+              .whitespace_nowrap()
+              .font_family(mono)
+              .text_color(t.dim)
+              .child(item.row.show),
+          );
+          continue;
+        }
+        const intra =
+          item.left &&
+          item.right &&
+          item.left.row.kind === "-" &&
+          item.right.row.kind === "+"
+            ? intralineDiffBounds(item.left.row.show, item.right.row.show)
+            : null;
+        out.push(
+          h_flex()
+            .id(`split-pair-${p}`)
+            .w_full()
+            .when(Boolean(splitMinW), (e) => e.min_w(splitMinW))
+            .flex_none()
+            .items_stretch()
+            .child(renderSideCell("l", item.left, intra?.left ?? null, p))
+            .child(renderSideCell("r", item.right, intra?.right ?? null, p)),
+        );
+        const indices = [];
+        if (item.left) indices.push(item.left.index);
+        if (item.right && item.right.index !== item.left?.index) {
+          indices.push(item.right.index);
+        }
+        if (this.revealRow !== null && indices.includes(this.revealRow)) {
+          this.scroll.scroll_to_item(
+            out.length - 1,
+            this.revealRowStrategy ?? "top",
+          );
+          this.revealRow = null;
+          this.revealRowStrategy = null;
+        }
+        for (const idx of indices) {
+          for (const c of under.get(idx) ?? []) push(c);
+        }
+        const showInlineHere =
+          this.pick && !this.editing && !this.replying
+            ? !this.dragging
+              ? indices.includes(hi)
+              : !this.dragMoved && indices.includes(this.dragPrevHi)
+            : false;
+        if (showInlineHere) {
+          out.push(this.inlineComposerCard(this.pick, t, { width: boxWidth }));
+          this.inlineDraftRendered = true;
+          if (this.revealDraft) {
+            this.scroll.scroll_to_item(out.length - 1);
+            this.revealDraft = false;
+          }
+        }
+      }
+      if (end < this.rows.length) {
+        const lastRow = Math.min(this.rows.length, end + PAGE);
+        out.push(
+          pager(
+            "page-down",
+            `↓ Rows ${end + 1} to ${lastRow} of ${this.rows.length}`,
+            end,
+          ),
+        );
+      }
+      this.reveal = null;
+      this.revealRow = null;
+      this.revealBlock = null;
+      return out;
     }
     for (let i = this.start; i < end; i++) {
       const row = this.rows[i];
@@ -4953,6 +5209,43 @@ export class Panel {
               pill("shape-raw", "Diff", this.raw, (cx) => this.setRaw(true, cx)),
             ),
         ),
+      )
+      .when(
+        Boolean(
+          this.open &&
+            !inEditor &&
+            !inFileComments &&
+            !this.blocks &&
+            this.rows.some(
+              (row) => row.kind === "+" || row.kind === "-" || row.kind === "@",
+            ),
+        ),
+        (e) =>
+          e.child(
+            h_flex()
+              .flex_none()
+              .gap(2)
+              .p(2)
+              .rounded(7)
+              .border_1()
+              .border_color(t.border)
+              .child(
+                pill(
+                  "diff-layout-unified",
+                  "Unified",
+                  this.diffLayout !== "split",
+                  (cx) => this.setDiffLayout("unified", cx),
+                ),
+              )
+              .child(
+                pill(
+                  "diff-layout-split",
+                  "Split",
+                  this.diffLayout === "split",
+                  (cx) => this.setDiffLayout("split", cx),
+                ),
+              ),
+          ),
       )
       .when(Boolean(this.open && this.open.view === "changes"), (e) => {
         const commitHash = this.open.commit ?? null;
