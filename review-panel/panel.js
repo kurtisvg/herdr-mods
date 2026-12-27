@@ -5665,7 +5665,11 @@ export class Panel {
       .when(
         Boolean(
           this.blocks &&
-            !this.mdSelection &&
+            !(
+              this.mdSelection &&
+              (isTouchUi() || !this.mdSelection.localPosition) &&
+              !writing
+            ) &&
             !showSubmit &&
             (!writing || this.inlineDraftRendered),
         ),
