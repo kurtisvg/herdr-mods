@@ -1192,6 +1192,7 @@ export default class Spaces extends View {
       this.machines.find((item) => item.name === machineName) ?? repair?.machine;
     const connected = !machineName || machine?.state === "connected";
     const rebuilt = this.rebuilt(machine) || Boolean(repair);
+    const localMachineLabel = shared("herdr.machine_name") || "This computer";
     const login =
       machine?.state === "needs_login" ? `hc machine login ${machineName}` : null;
     const folded = this.folded.has(machineName);
@@ -1200,7 +1201,7 @@ export default class Spaces extends View {
       ? `${machineName} needs a login: run ${login}. Click for Copy.`
       : machineName
         ? `${machineName} · ${connected ? "connected" : stateLabel}`
-        : "This computer";
+        : localMachineLabel;
     const icon = svg(
       `mods/workspace-chrome/${machineName ? "server" : "monitor"}.svg`,
     )
@@ -1266,7 +1267,7 @@ export default class Spaces extends View {
       )
       .when(!collapsed, (el) =>
         el
-          .child(div().flex_1().truncate().child(machineName ?? "This computer"))
+          .child(div().flex_1().truncate().child(machineName ?? localMachineLabel))
           .when(!connected && !rebuilt && !login, (c) =>
             c.child(div().flex_none().child(stateLabel)),
           )
@@ -1405,7 +1406,7 @@ export default class Spaces extends View {
               .w(RAIL_CELL)
               .rounded(6)
               .justify_center()
-              .tooltip(`New space on ${machineName ?? "this computer"}`)
+              .tooltip(`New space on ${machineName ?? localMachineLabel}`)
               .child(
                 h_flex()
                   .size(18)
