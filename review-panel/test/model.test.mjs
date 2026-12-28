@@ -8,6 +8,7 @@ import {
   selection,
   lines,
   where,
+  commentMatchesOpen,
   editorLines,
   lineRangeOffsets,
   locate,
@@ -2564,6 +2565,55 @@ test("intralineDiffBounds and highlightSpanRange preserve syntax colors across w
     wrapped.flat().some((s) => s[0] === "fo" && s[2] === "del") ||
       wrapped.flat().some((s) => s[2] === "del"),
     true,
+  );
+});
+
+test("commit-aware comments format @ <short> in where/formatReview and isolate by commit", () => {
+  const workComment = {
+    id: "c1",
+    path: "src/app.js",
+    from: 10,
+    to: 12,
+    quote: ["a", "b", "c"],
+    text: "working change note",
+  };
+  const commitComment = {
+    id: "c2",
+    path: "src/app.js",
+    from: 42,
+    to: 42,
+    commit: "a1b2c3d4e5f6070809",
+    commitShort: "a1b2c3d",
+    quote: ["oldLine()"],
+    text: "why was this changed?",
+  };
+  assert.equal(where(workComment), "src/app.js:10-12");
+  assert.equal(where(commitComment), "src/app.js:42 @ a1b2c3d");
+  assert.equal(
+    where({ path: "x.js", from: 3, to: 3, commit: "deadbeef1234" }),
+    "x.js:3 @ deadbee",
+  );
+
+  const formatted = formatReview({
+    root: "/repo",
+    note: "",
+    comments: [commitComment],
+  });
+  assert.match(formatted, /\[c2\] src\/app\.js:42 @ a1b2c3d/);
+
+  assert.equal(commentMatchesOpen(workComment, { path: "src/app.js" }), true);
+  assert.equal(
+    commentMatchesOpen(workComment, { path: "src/app.js", commit: "a1b2c3d4e5f6070809" }),
+    false,
+  );
+  assert.equal(
+    commentMatchesOpen(commitComment, { path: "src/app.js", commit: "a1b2c3d4e5f6070809" }),
+    true,
+  );
+  assert.equal(commentMatchesOpen(commitComment, { path: "src/app.js" }), false);
+  assert.equal(
+    commentMatchesOpen(commitComment, { path: "src/app.js", commit: "otherhash" }),
+    false,
   );
 });
 

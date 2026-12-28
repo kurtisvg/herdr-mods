@@ -126,8 +126,19 @@ export function selection(rows, a, b, path) {
 export const lines = (c) =>
   `${c.from}${c.to !== c.from ? `-${c.to}` : ""}${c.removed ? " (removed)" : ""}`;
 
-// "src/app.py:12-14".
-export const where = (c) => `${c.path}:${lines(c)}`;
+// "src/app.py:12-14" or "src/app.py:12-14 @ a1b2c3d" for commit comments.
+export const where = (c) => {
+  const ref = c.commitShort || (c.commit ? String(c.commit).slice(0, 7) : "");
+  return `${c.path}:${lines(c)}${ref ? ` @ ${ref}` : ""}`;
+};
+
+// True when comment `c` belongs to the currently open file/commit context.
+// Past-commit comments only appear when viewing that exact commit; working-tree
+// and file-browser comments (`!c.commit`) only appear outside past commits.
+export const commentMatchesOpen = (c, open) => {
+  if (!c || !open || c.path !== open.path) return false;
+  return (c.commit ?? null) === (open.commit ?? null);
+};
 
 // Maps a UTF-16 selection [start, end) in EditorState to 0-based rows of `text`.
 // When a selection ends right after a newline (such as a triple-clicked line),

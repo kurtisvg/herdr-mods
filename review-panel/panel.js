@@ -56,6 +56,7 @@ import {
   selection,
   lines,
   where,
+  commentMatchesOpen,
   editorLines,
   lineRangeOffsets,
   locate,
@@ -1136,9 +1137,9 @@ export class Panel {
     this.limited = found.length > CHANGED;
   }
 
-  openCommit(commit, cx) {
+  openCommit(commit, cx, { keepOpen = false } = {}) {
     if (!commit || !this.root) return;
-    if (this.open) this.shut();
+    if (!keepOpen && this.open) this.shut();
     const seq = ++this.commitSeq;
     const root = this.root;
     const on = this.on;
@@ -1240,7 +1241,7 @@ export class Panel {
     }
   }
 
-  openCommitFile(file, cx) {
+  openCommitFile(file, cx, { comment = null } = {}) {
     if (!file || !this.selectedCommit) return;
     this.shut();
     this.history = [];
@@ -1253,9 +1254,48 @@ export class Panel {
       binary: Boolean(file.binary),
     };
     this.start = 0;
-    this.jump = "top";
+    this.jump = comment ?? "top";
     this.fetch(cx);
     cx.notify();
+  }
+
+  openFromComment(c, cx) {
+    if (!c) return;
+    if (stateOf(c) === "resolved") this.unfolded.add(c.id);
+    if (!c.commit) {
+      this.show(c.path, c.view ?? "files", cx, { comment: c.id });
+      return;
+    }
+    this.confirmDeleteAll = null;
+    if (this.mode !== "changes") {
+      this.mode = "changes";
+      this.seenMode = "changes";
+      localStorage.setItem("mode", "changes");
+      setShared("review-panel.mode", "changes");
+    }
+    const short = c.commitShort || String(c.commit).slice(0, 7);
+    const known =
+      this.selectedCommit?.hash === c.commit
+        ? this.selectedCommit
+        : this.commits.find((cm) => cm.hash === c.commit) ?? {
+            hash: c.commit,
+            short,
+            subject: "",
+            author: "",
+            when: "",
+            shortWhen: "",
+            isHead: false,
+            label: "",
+          };
+    if (this.selectedCommit?.hash !== c.commit) {
+      this.openCommit(known, cx, { keepOpen: true });
+    }
+    const fileRec = this.selectedCommit?.files?.find((f) => f.path === c.path) ?? {
+      path: c.path,
+      status: "M",
+      binary: false,
+    };
+    this.openCommitFile(fileRec, cx, { comment: c.id });
   }
 
   async loadFolder(path, context) {
@@ -2320,7 +2360,14 @@ export class Panel {
       this.draft.set_value("");
       this.hasText = false;
     }
-    this.pick = { ...pick, view: this.open.view };
+    const commitMeta = this.open.commit
+      ? {
+          commit: this.open.commit,
+          commitShort:
+            this.open.commitShort || String(this.open.commit).slice(0, 7),
+        }
+      : {};
+    this.pick = { ...pick, view: this.open.view, ...commitMeta };
     this.copied = false;
     this.status = null;
   }
@@ -2437,11 +2484,14 @@ export class Panel {
     cx.notify();
   }
 
-  removeResolved(cx, path = null) {
+  removeResolved(cx, path = null, commit = undefined) {
     const set = this.mine();
     if (!set) return;
     const drop = (c) =>
-      stateOf(c) === "resolved" && (!path || c.path === path);
+      stateOf(c) === "resolved" &&
+      (!path ||
+        (c.path === path &&
+          (commit === undefined || (c.commit ?? null) === (commit ?? null))));
     const gone = set.comments.filter(drop).map((c) => c.id);
     if (!gone.length) return;
     set.comments = set.comments.filter((c) => !drop(c));
@@ -2454,10 +2504,13 @@ export class Panel {
     cx.notify();
   }
 
-  removeAll(cx, path = null) {
+  removeAll(cx, path = null, commit = undefined) {
     const set = this.mine();
     if (!set) return;
-    const drop = (c) => !path || c.path === path;
+    const drop = (c) =>
+      !path ||
+      (c.path === path &&
+        (commit === undefined || (c.commit ?? null) === (commit ?? null)));
     const gone = set.comments.filter(drop).map((c) => c.id);
     if (!gone.length) return;
     set.comments = set.comments.filter((c) => !drop(c));
@@ -2815,9 +2868,10 @@ export class Panel {
         );
       } else {
         const viewedMap = this.viewedMap();
+        const commitBadge = badge?.forCommit ? badge.forCommit(c.hash) : null;
         for (const f of c.files) {
           out.push(
-            this.renderFileChangeRow(f, t, null, {
+            this.renderFileChangeRow(f, t, commitBadge, {
               idPrefix: `commit-file-${c.short}`,
               active:
                 this.open?.commit === c.hash && this.open?.path === f.path,
@@ -3003,6 +3057,9 @@ export class Panel {
                   .child(c.label),
               ),
             )
+            .when(Boolean(badge?.hasCommit?.(c.hash)), (e) =>
+              e.child(badge.drawCommit(c.hash)),
+            )
             .child(
               div()
                 .flex_none()
@@ -3152,7 +3209,7 @@ export class Panel {
       );
   }
 
-  commentActionsRow(t, scope, totalCount, resolvedCount, path = null) {
+  commentActionsRow(t, scope, totalCount, resolvedCount, path = null, commit = undefined) {
     const confirming = this.confirmDeleteAll === scope;
     const prefix = path ? "file" : "tab";
     return h_flex()
@@ -3171,7 +3228,7 @@ export class Panel {
             .text_color(t.muted)
             .cursor_pointer()
             .hover((s) => s.text_color(t.foreground))
-            .on_click((_e, cx) => this.removeResolved(cx, path))
+            .on_click((_e, cx) => this.removeResolved(cx, path, commit))
             .child(`Delete ${resolvedCount} resolved`),
         ),
       )
@@ -3198,7 +3255,7 @@ export class Panel {
               .flex_none()
               .text_color(t.ansi1)
               .cursor_pointer()
-              .on_click((_e, cx) => this.removeAll(cx, path))
+              .on_click((_e, cx) => this.removeAll(cx, path, commit))
               .child(`Confirm delete all (${totalCount})`),
           )
           .child(
@@ -3230,10 +3287,11 @@ export class Panel {
       rows.push(
         this.commentActionsRow(
           t,
-          `file:${this.open.path}`,
+          `file:${this.open.commit ?? ""}:${this.open.path}`,
           ordered.length,
           resolved.length,
           this.open.path,
+          this.open.commit ?? null,
         ),
       );
     }
@@ -3246,8 +3304,7 @@ export class Panel {
       this.commentListRow(c, t, {
         idPrefix: "cr",
         location: where(c),
-        onClick: (cx) =>
-          this.show(c.path, c.view ?? "files", cx, { comment: c.id }),
+        onClick: (cx) => this.openFromComment(c, cx),
       }),
     );
     if (ordered.length) {
@@ -3802,7 +3859,7 @@ export class Panel {
     const colMax = 780;
     const colRoom = Math.max(160, Math.min(colMax, panelWidth) - padX * 2 - 12);
 
-    const fileComments = comments.filter((c) => c.path === this.open.path);
+    const fileComments = comments.filter((c) => commentMatchesOpen(c, this.open));
     const anchorLines = fileComments
       .filter((c) => !c.removed && Number.isFinite(c.to))
       .map((c) => c.to);
@@ -4241,7 +4298,7 @@ export class Panel {
     return out;
   }
   code(t, comments, mono, boxWidth, cx) {
-    const mine = comments.filter((c) => c.path === this.open.path);
+    const mine = comments.filter((c) => commentMatchesOpen(c, this.open));
     const under = new Map();
     const out = [];
     const lo = this.anchor === null ? -1 : Math.min(this.anchor, this.head);
@@ -4939,25 +4996,42 @@ export class Panel {
     const tabName = !here ? "" : here.named ? here.name : `tab ${here.name}`;
 
     const counts = new Map();
+    const commitCounts = new Map();
+    const commitFileCounts = new Map();
     const live = comments.filter((c) => stateOf(c) !== "resolved");
     const pending = unsent(comments).length;
-    for (const c of live) counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
+    for (const c of live) {
+      if (c.commit) {
+        commitCounts.set(c.commit, (commitCounts.get(c.commit) ?? 0) + 1);
+        const cfKey = `${c.commit}\0${c.path}`;
+        commitFileCounts.set(cfKey, (commitFileCounts.get(cfKey) ?? 0) + 1);
+      } else {
+        counts.set(c.path, (counts.get(c.path) ?? 0) + 1);
+      }
+    }
+    const drawBadgePill = (n) =>
+      div()
+        .flex_none()
+        .h(16)
+        .min_w(16)
+        .px(4)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(8)
+        .bg(t.accent)
+        .text_color(t.accent_foreground)
+        .text_size(10)
+        .child(String(n));
     const badge = {
       has: (path) => counts.has(path),
-      draw: (path) =>
-        div()
-          .flex_none()
-          .h(16)
-          .min_w(16)
-          .px(4)
-          .flex()
-          .items_center()
-          .justify_center()
-          .rounded(8)
-          .bg(t.accent)
-          .text_color(t.accent_foreground)
-          .text_size(10)
-          .child(String(counts.get(path))),
+      draw: (path) => drawBadgePill(counts.get(path)),
+      hasCommit: (hash) => commitCounts.has(hash),
+      drawCommit: (hash) => drawBadgePill(commitCounts.get(hash)),
+      forCommit: (hash) => ({
+        has: (path) => commitFileCounts.has(`${hash}\0${path}`),
+        draw: (path) => drawBadgePill(commitFileCounts.get(`${hash}\0${path}`)),
+      }),
     };
     const marks = new Map(this.files.map((f) => [f.path, f.status]));
     this.inlineDraftRendered = false;
@@ -5025,7 +5099,7 @@ export class Panel {
       Boolean(this.editor);
     const editLabel = this.on ? "Read" : "Edit";
     const fileComments = this.open
-      ? comments.filter((c) => c.path === this.open.path)
+      ? comments.filter((c) => commentMatchesOpen(c, this.open))
       : [];
     const allCommentsLabel = fileComments.length
       ? `All comments ${fileComments.length}`
